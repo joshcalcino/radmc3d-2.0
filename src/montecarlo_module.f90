@@ -208,6 +208,9 @@ double precision, allocatable :: mcscat_scatsrc_iquv(:,:,:,:)
 ! stored in mc_frequencies. 
 !
 double precision, allocatable :: mcscat_meanint(:,:)
+double precision, allocatable :: mcscat_meanint_thr(:,:)
+logical :: use_meanint_thr = .false.
+integer :: nthreads_meanint = 0
 !
 ! The array of the thermal emissivity
 !
@@ -268,7 +271,8 @@ integer :: selectscat_iscat_last  = 1000000000
 ! nthreads gives the number of threads used for the parallelization
 ! nprocs gives the number of processor cores which are available
 !
-!$ integer :: id,nthreads,nprocs,conflict_counter
+integer :: id=0
+!$ integer :: nthreads,nprocs,conflict_counter
 !
 ! OpenMP Parallellization:
 ! Global variables used in subroutine calls within the parallel region which are threadprivate
@@ -699,15 +703,6 @@ subroutine montecarlo_init(params,ierr,mcaction,resetseed)
   elseif((mcaction.eq.101).or.(mcaction.eq.102)) then
      !
      ! The frequency-by-frequency scattering Monte Carlo simulation
-     !
-     ! OpenMP Parallellization: Allocate the lock array
-     !
-     !$ if(allocated(lock)) deallocate(lock)
-     !$ allocate(lock(1:nrcells),STAT=ierr)
-     !$ if(ierr.ne.0) then
-     !$    write(stdo,*) 'ERROR in Montecarlo Module: Could not allocate lock array.'
-     !$    stop
-     !$ endif
      !
      ! Check that the dust temperatures are there
      !
@@ -1200,6 +1195,9 @@ subroutine montecarlo_partial_cleanup()
   if(allocated(zcumul)) deallocate(zcumul)
   if(allocated(mcscat_scatsrc_iquv)) deallocate(mcscat_scatsrc_iquv)
   if(allocated(mcscat_meanint)) deallocate(mcscat_meanint)
+  if(allocated(mcscat_meanint_thr)) deallocate(mcscat_meanint_thr)
+  use_meanint_thr = .false.
+  nthreads_meanint = 0
   if(allocated(mc_cumulthermemis)) deallocate(mc_cumulthermemis)
   if(allocated(mc_stellarsrc_templates)) deallocate(mc_stellarsrc_templates)
   if(allocated(mc_energy_stars)) deallocate(mc_energy_stars)
@@ -2218,6 +2216,8 @@ subroutine do_monte_carlo_bjorkmanwood(params,ierror,resetseed)
   integer*8 :: iphot,ipstart,nphot,cnt,cntdump,countwrite
   integer :: iseeddum,isd,itemplate
   integer :: perc
+  integer :: omp_chunk
+  integer*8 :: local_cnt,report_batch,cnt_after,prev_step,curr_step,cnt_disp,ievent_phot
   logical :: mc_emergency_break
   !$ integer :: i
   !$ conflict_counter = 0
@@ -2576,6 +2576,12 @@ subroutine do_monte_carlo_bjorkmanwood(params,ierror,resetseed)
       cnt = 0
    endif
    !
+   ! Count set to 0 for batched progress updates
+   !
+   cnt = 0_8
+   omp_chunk = int(max(1_8, min(4096_8, max(1_8, (nphot - ipstart + 1_8) / 1024_8))))
+   report_batch = max(1_8, min(countwrite, 4096_8))
+   !
    ! OpenMP Parallellization:
    !
    !$ seconds = omp_get_wtime()
@@ -2594,7 +2600,7 @@ subroutine do_monte_carlo_bjorkmanwood(params,ierror,resetseed)
    !
    !!$ Local variables from 'do_monte_carlo_bjorkmanwood'
    !
-   !$OMP PRIVATE(ierrpriv) &
+   !$OMP PRIVATE(ierrpriv,ievent_phot,local_cnt,cnt_after,prev_step,curr_step,cnt_disp,frac,perc) &
    !
    !!$ Global variables from other modules used in the subroutine 'do_monte_carlo_bjorkmanwood'
    !!$ or in other subroutine calls within the parallel section
@@ -2610,7 +2616,8 @@ subroutine do_monte_carlo_bjorkmanwood(params,ierror,resetseed)
    !$ nthreads=OMP_get_num_threads()
   !$ CONTINUE
    !$ iseed=-abs(iseed_start+id)
-   !$OMP DO SCHEDULE(dynamic)
+   local_cnt = 0_8
+   !$OMP DO SCHEDULE(dynamic,omp_chunk)
    !
    ! Launch all the photons
    !
@@ -2623,16 +2630,25 @@ subroutine do_monte_carlo_bjorkmanwood(params,ierror,resetseed)
          !
          ! Message
          !
-         !$OMP CRITICAL
-         cnt   = cnt + 1
-         if(mod(cnt,countwrite).eq.0) then
-            if (cnt.gt.nphot) cnt = nphot
-            frac = dble(cnt)/dble(nphot)
-            perc = int(frac*100.d0)
-            write(stdo,'(A,"Progress ",I3,"%",1X,I15,"/",I15)',advance='no') char(13), perc, cnt, nphot
-            call flush(stdo)
+         local_cnt = local_cnt + 1_8
+         if(local_cnt.ge.report_batch) then
+            !$OMP ATOMIC CAPTURE
+            cnt = cnt + local_cnt
+            cnt_after = cnt
+            !$OMP END ATOMIC
+            prev_step = (cnt_after - local_cnt) / countwrite
+            curr_step = cnt_after / countwrite
+            if(curr_step.gt.prev_step) then
+               !$OMP CRITICAL (mc_progress_crit)
+               cnt_disp = min(curr_step * countwrite, nphot)
+               frac = dble(cnt_disp)/dble(nphot)
+               perc = int(frac*100.d0)
+               write(stdo,'(A,"Progress ",I3,"%",1X,I15,"/",I15)',advance='no') char(13), perc, cnt_disp, nphot
+               call flush(stdo)
+               !$OMP END CRITICAL (mc_progress_crit)
+            endif
+            local_cnt = 0_8
          endif
-         !$OMP END CRITICAL
          !
          ! Safety dump? [DISABLED]
          !
@@ -2648,7 +2664,8 @@ subroutine do_monte_carlo_bjorkmanwood(params,ierror,resetseed)
          ! Call the walk routine
          !
          !!$ Some critical sections are hidden within this subroutine call
-         call walk_full_path_bjorkmanwood(params,ierrpriv)
+         call walk_full_path_bjorkmanwood(params,ierrpriv,ievent_phot)
+         ieventcounttot = ieventcounttot + ievent_phot
          !       
          ! If ierrpriv.ne.0 then an error occurred. This is rare, so continue
          ! but increase the error counter.
@@ -2674,6 +2691,24 @@ subroutine do_monte_carlo_bjorkmanwood(params,ierror,resetseed)
       endif
    enddo
    !$OMP END DO
+   if(local_cnt.gt.0_8) then
+      !$OMP ATOMIC CAPTURE
+      cnt = cnt + local_cnt
+      cnt_after = cnt
+      !$OMP END ATOMIC
+      prev_step = (cnt_after - local_cnt) / countwrite
+      curr_step = cnt_after / countwrite
+      if(curr_step.gt.prev_step) then
+         !$OMP CRITICAL (mc_progress_crit)
+         cnt_disp = min(curr_step * countwrite, nphot)
+         frac = dble(cnt_disp)/dble(nphot)
+         perc = int(frac*100.d0)
+         write(stdo,'(A,"Progress ",I3,"%",1X,I15,"/",I15)',advance='no') char(13), perc, cnt_disp, nphot
+         call flush(stdo)
+         !$OMP END CRITICAL (mc_progress_crit)
+      endif
+      local_cnt = 0_8
+   endif
    !$OMP END PARALLEL
    write(stdo,*)
    call flush(stdo)
@@ -2815,7 +2850,7 @@ subroutine do_monte_carlo_scattering(params,ierror,resetseed,scatsrc,meanint)
   implicit none
   type(mc_params) :: params
   integer :: ierror,ierrpriv,inu
-  doubleprecision :: ener,lumtotinv,temp,freq,fact
+  doubleprecision :: ener,lumtotinv,temp,freq,fact,dum
   doubleprecision :: frac
   logical :: ievenodd
   logical,optional :: resetseed
@@ -2826,9 +2861,11 @@ subroutine do_monte_carlo_scattering(params,ierror,resetseed,scatsrc,meanint)
   integer :: ispec,istar,icell,illum
   integer :: iseeddum,isd,itemplate,nsrc,nstarsrc
   integer :: perc
+  integer :: omp_chunk,nthreads_max,ithr
+  integer*8 :: local_cnt,report_batch,cnt_after,prev_step,curr_step,cnt_disp,ievent_phot
   logical :: mc_emergency_break
   doubleprecision:: seconds
-  !$ integer :: ierr,i
+  integer :: ierr
   !$ conflict_counter = 0
   !
   ! Some consistency checks
@@ -2988,9 +3025,37 @@ subroutine do_monte_carlo_scattering(params,ierror,resetseed,scatsrc,meanint)
   !write(stdo,*) 'Starting scattering Monte Carlo simulation....'
   !call flush(stdo)
   !
+  ! Optionally allocate lock-free per-thread mean-intensity accumulation buffer
+  ! for OpenMP mcmono runs (max 16 GiB).
+  !
+  use_meanint_thr = .false.
+  nthreads_meanint = 0
+  nthreads_max = 1
+  !$ nthreads_max = omp_get_max_threads()
+  if(compute_meanint.and.(nthreads_max.gt.1)) then
+     if(int(nthreads_max,8)*int(nrcells,8)*8_8 .le. 16_8*1024_8*1024_8*1024_8) then
+        allocate(mcscat_meanint_thr(1:nrcells,0:nthreads_max-1),STAT=ierr)
+        if(ierr.eq.0) then
+           use_meanint_thr = .true.
+           nthreads_meanint = nthreads_max
+           !$OMP PARALLEL DO PRIVATE(icell,ithr) SCHEDULE(static)
+           do icell=1,nrcells
+              do ithr=0,nthreads_meanint-1
+                 mcscat_meanint_thr(icell,ithr) = 0.d0
+              enddo
+           enddo
+           !$OMP END PARALLEL DO
+        endif
+     endif
+  endif
+  !
   ! Loop over all mc_frequencies
   !
   do inu=1,mc_nrfreq
+     !
+     ! Reset per-wavelength progress counter
+     !
+     cnt = 0_8
      !
      ! Message
      !
@@ -3194,14 +3259,12 @@ subroutine do_monte_carlo_scattering(params,ierror,resetseed,scatsrc,meanint)
      ! Set ray_inu to inu
      !
      ray_inu = inu
+     omp_chunk = int(max(1_8, min(4096_8, max(1_8, nphot / 1024_8))))
+     report_batch = max(1_8, min(countwrite, 4096_8))
      !
      ! OpenMP Parallellization:
      !
      !$ seconds = omp_get_wtime()
-     !
-     !$ do i=1,size(lock)
-     !$    call omp_init_lock(lock(i))
-     !$ enddo
      !
      ! Note: Here the nr of threads was set in a previous version. 
      !       This is now done in the main.f90
@@ -3211,7 +3274,7 @@ subroutine do_monte_carlo_scattering(params,ierror,resetseed,scatsrc,meanint)
      !!!!!$OMP shared(countwrite,stdo,nphot,nthreads,lock)
      !!!!!$OMP shared(mc_emergency_break,cntdump,cnt,mc_openmp_parallel,inu,iseed_start,params)
      !
-     !$OMP PRIVATE(ierrpriv) &
+     !$OMP PRIVATE(ierrpriv,ievent_phot,local_cnt,cnt_after,prev_step,curr_step,cnt_disp,frac,perc) &
      !
      !!$ Global variables from 'montecarlo_module.f90' used in the subroutine 'do_monte_carlo_scattering'
      !
@@ -3223,7 +3286,8 @@ subroutine do_monte_carlo_scattering(params,ierror,resetseed,scatsrc,meanint)
      !$ nthreads=OMP_get_num_threads()
   !$ CONTINUE
      !$ iseed=-abs(iseed_start+id)
-     !$OMP DO SCHEDULE(dynamic)
+     local_cnt = 0_8
+     !$OMP DO SCHEDULE(dynamic,omp_chunk)
      !
      ! Launch all the photons for this wavelength
      !
@@ -3236,16 +3300,25 @@ subroutine do_monte_carlo_scattering(params,ierror,resetseed,scatsrc,meanint)
         !
         ! Message
         !
-        !$OMP CRITICAL
-        cnt   = cnt + 1
-        if(mod(cnt,countwrite).eq.0) then
-           if (cnt.gt.nphot) cnt = nphot
-           frac = dble(cnt)/dble(nphot)
-           perc = int(frac*100.d0)
-           write(stdo,'(A,"Progress ",I3,"%",1X,I15,"/",I15)',advance='no') char(13), perc, cnt, nphot
-           call flush(stdo)
+        local_cnt = local_cnt + 1_8
+        if(local_cnt.ge.report_batch) then
+           !$OMP ATOMIC CAPTURE
+           cnt = cnt + local_cnt
+           cnt_after = cnt
+           !$OMP END ATOMIC
+           prev_step = (cnt_after - local_cnt) / countwrite
+           curr_step = cnt_after / countwrite
+           if(curr_step.gt.prev_step) then
+              !$OMP CRITICAL (mc_progress_crit)
+              cnt_disp = min(curr_step * countwrite, nphot)
+              frac = dble(cnt_disp)/dble(nphot)
+              perc = int(frac*100.d0)
+              write(stdo,'(A,"Progress ",I3,"%",1X,I15,"/",I15)',advance='no') char(13), perc, cnt_disp, nphot
+              call flush(stdo)
+              !$OMP END CRITICAL (mc_progress_crit)
+           endif
+           local_cnt = 0_8
         endif
-        !$OMP END CRITICAL
         !
         ! Safety dump? [DISABLED]
         !
@@ -3259,7 +3332,8 @@ subroutine do_monte_carlo_scattering(params,ierror,resetseed,scatsrc,meanint)
         !
         ! Call the walk routine
         !
-        call walk_full_path_scat(params,inu,ierrpriv)
+        call walk_full_path_scat(params,inu,ierrpriv,ievent_phot)
+        ieventcounttot = ieventcounttot + ievent_phot
         !       
         ! If ierrpriv.ne.0 then an error occurred. This is rare, so continue
         ! but increase the error counter.
@@ -3276,16 +3350,40 @@ subroutine do_monte_carlo_scattering(params,ierror,resetseed,scatsrc,meanint)
         !      endif
      end if
   enddo
-  !$OMP END DO 
+  !$OMP END DO
+  if(local_cnt.gt.0_8) then
+     !$OMP ATOMIC CAPTURE
+     cnt = cnt + local_cnt
+     cnt_after = cnt
+     !$OMP END ATOMIC
+     prev_step = (cnt_after - local_cnt) / countwrite
+     curr_step = cnt_after / countwrite
+     if(curr_step.gt.prev_step) then
+        !$OMP CRITICAL (mc_progress_crit)
+        cnt_disp = min(curr_step * countwrite, nphot)
+        frac = dble(cnt_disp)/dble(nphot)
+        perc = int(frac*100.d0)
+        write(stdo,'(A,"Progress ",I3,"%",1X,I15,"/",I15)',advance='no') char(13), perc, cnt_disp, nphot
+        call flush(stdo)
+        !$OMP END CRITICAL (mc_progress_crit)
+     endif
+     local_cnt = 0_8
+  endif
   !$OMP END PARALLEL
+  if(use_meanint_thr) then
+     !$OMP PARALLEL DO PRIVATE(icell,ithr,dum) SCHEDULE(static)
+     do icell=1,nrcells
+        dum = 0.d0
+        do ithr=0,nthreads_meanint-1
+           dum = dum + mcscat_meanint_thr(icell,ithr)
+           mcscat_meanint_thr(icell,ithr) = 0.d0
+        enddo
+        mcscat_meanint(inu,icell) = mcscat_meanint(inu,icell) + dum
+     enddo
+     !$OMP END PARALLEL DO
+  endif
   write(stdo,*)
   call flush(stdo)
-  !
-  ! OpenMP Parallellization: destroy locks
-  !
-  !$ do i=1,size(lock)
-  !$    call omp_destroy_lock(lock(i))  
-  !$ enddo
   !
   ! OpenMP Parallellization: Diagnostic messages
   !
@@ -3296,9 +3394,15 @@ subroutine do_monte_carlo_scattering(params,ierror,resetseed,scatsrc,meanint)
   !!$ close(200)
 
   if(mc_emergency_break) then
+      if(allocated(mcscat_meanint_thr)) deallocate(mcscat_meanint_thr)
+      use_meanint_thr = .false.
+      nthreads_meanint = 0
       return
   endif
   enddo
+  if(allocated(mcscat_meanint_thr)) deallocate(mcscat_meanint_thr)
+  use_meanint_thr = .false.
+  nthreads_meanint = 0
   !
   ! If the optically very thick cells are skipped as sources of photons,
   ! then also make their scattering source functions equal to the planck
@@ -4233,10 +4337,11 @@ end subroutine do_lambda_starlight_single_scattering_simple
 !     the energy lost by a package. It only stops after leaving 
 !     the grid.
 !--------------------------------------------------------------------------
-subroutine walk_full_path_bjorkmanwood(params,ierror)
+subroutine walk_full_path_bjorkmanwood(params,ierror,ievent_phot)
   implicit none
   type(mc_params) :: params
   integer :: ierror
+  integer*8, intent(out) :: ievent_phot
   !
   double precision :: taupath,sint,epsdist
   double precision :: dir(1:3),enold,albedo,dum,g,rn
@@ -4267,6 +4372,7 @@ subroutine walk_full_path_bjorkmanwood(params,ierror)
   !
   ! Reset
   !
+  ievent_phot = 0_8
   iqactive = 0
   mc_photon_destroyed = .false.
   !
@@ -5195,7 +5301,7 @@ subroutine walk_full_path_bjorkmanwood(params,ierror)
      !
      ! For debugging: Increase event counter
      !
-     ieventcounttot = ieventcounttot + 1
+     ievent_phot = ievent_phot + 1_8
      !
      ! If requested, see if we can do a Modified Random Walk (MRW) from
      ! this point onward until we exit the cell again. This is 
@@ -5237,14 +5343,7 @@ subroutine walk_full_path_bjorkmanwood(params,ierror)
               !
               ! OpenMP: Lock this cell
               !
-              !$ continue=.true.
-              !$ do while(.NOT. omp_test_lock(lock(ray_index)))
-              !$    if(continue)then
-              !$omp atomic
-              !$       conflict_counter=conflict_counter+1
-              !$       continue=.false.
-              !$    end if
-              !$ end do
+              !$ call omp_set_lock(lock(ray_index))
               !
               ! Set the dust temperature to -1, so that we can see if
               ! we have already calculated it or not (because we don't
@@ -5459,10 +5558,8 @@ subroutine walk_full_path_bjorkmanwood(params,ierror)
                     !
                     mrw_dcumen(:) = mc_cumulener(:,ray_index)
                     do ispec=1,dust_nr_species
-                            !$OMP CRITICAL
                        mc_cumulener(ispec,ray_index) = mrw_energy *  &
                             alpha_a_pm(ispec) / alpha_a_pm_tot
-                            !$OMP END CRITICAL
                     enddo
                     !
                     ! We calculate the delta cumulener
@@ -5551,10 +5648,11 @@ end subroutine walk_full_path_bjorkmanwood
 !     the energy lost by a package. It only stops after leaving 
 !     the grid.
 !--------------------------------------------------------------------------
-subroutine walk_full_path_scat(params,inu,ierror)
+subroutine walk_full_path_scat(params,inu,ierror,ievent_phot)
   implicit none
   type(mc_params) :: params
   integer :: ierror,inu
+  integer*8, intent(out) :: ievent_phot
   !
   double precision :: taupath,ener,sint,epsdist
   double precision :: dir(1:3),enold,albedo,dum,g,rn
@@ -5580,6 +5678,7 @@ subroutine walk_full_path_scat(params,inu,ierror)
   !
   ! Reset
   !
+  ievent_phot = 0_8
   iqactive = 0
   mc_photon_destroyed = .false.
   ray_inu  = inu
@@ -6324,8 +6423,7 @@ subroutine walk_full_path_scat(params,inu,ierror)
      ! For debugging: Increase event counter
      !
 !!     ieventcount = ieventcount + 1
-     !$omp atomic
-     ieventcounttot = ieventcounttot + 1
+     ievent_phot = ievent_phot + 1_8
      !
      ! For selectscat: Increase counter
      !
@@ -6396,10 +6494,12 @@ subroutine walk_cells_thermal(params,taupath,iqactive,arrived, &
      !
      if(params%debug_write_stats.ne.0) then
         if(ray_index.ge.1) then
+           !$OMP CRITICAL (mc_stats_crit)
            if(mc_iphotcurr.gt.mc_ilastphot(ray_index)) then
               mc_iphotcount(ray_index) = mc_iphotcount(ray_index) + 1
               mc_ilastphot(ray_index)  = mc_iphotcurr
            endif
+           !$OMP END CRITICAL (mc_stats_crit)
         endif
      endif
      !
@@ -6457,12 +6557,6 @@ subroutine walk_cells_thermal(params,taupath,iqactive,arrived, &
      ! If error, return
      !
      if(ierror.ne.0) then
-        !
-        ! OpenMP Parallellization: Release lock on this cell
-        !
-        !$ if(ray_index .ge. 1 )then
-        !$    call omp_unset_lock(lock(ray_index));
-        !$ endif
         return
      endif
      !
@@ -6526,6 +6620,7 @@ subroutine walk_cells_thermal(params,taupath,iqactive,arrived, &
         ! Add energy to cell
         !
         dum = absorb * (taupath-tau) * energy / alpha_a_tot
+        !$ call omp_set_lock(lock(ray_index))
         if(iqactive.le.0) then
            do ispec=1,dust_nr_species
               mc_cumulener(ispec,ray_index) = mc_cumulener(ispec,ray_index) +  &
@@ -6549,6 +6644,7 @@ subroutine walk_cells_thermal(params,taupath,iqactive,arrived, &
                    ( cellvolume(ray_index) * freq_dnu(ray_inu) *                   &
                      alpha_tot * 12.566371d0 )
         endif
+        !$ call omp_unset_lock(lock(ray_index))
         !
         ! Compute the location of this point
         !
@@ -6600,12 +6696,6 @@ subroutine walk_cells_thermal(params,taupath,iqactive,arrived, &
         !
         arrived = .false.
         mc_photon_destroyed = .false.
-        !
-        ! OpenMP Parallellization: Release lock on this cell
-        !
-        !$ if(ray_index .ge. 1 )then
-        !$    call omp_unset_lock(lock(ray_index));
-        !$ endif
         return
         !
      endif
@@ -6617,6 +6707,7 @@ subroutine walk_cells_thermal(params,taupath,iqactive,arrived, &
         ! We are in a cell. So add energy to cell
         !
         dum = absorb * dtau * energy / alpha_a_tot
+        !$ call omp_set_lock(lock(ray_index))
         do ispec=1,dust_nr_species
            if((dust_quantum(ispec).eq.0).or.(iqactive.le.0)) then 
               mc_cumulener(ispec,ray_index) =                          &
@@ -6633,17 +6724,12 @@ subroutine walk_cells_thermal(params,taupath,iqactive,arrived, &
                    ( cellvolume(ray_index) * freq_dnu(ray_inu) *       &
                      alpha_tot * 12.566371d0 )
         endif
+        !$ call omp_unset_lock(lock(ray_index))
      endif
      !
      ! Increase the tau
      !
      tau = tau + dtau
-     !
-     ! OpenMP Parallellization: Release lock on this cell
-     !
-     !$ if(ray_index .ge. 1 )then
-     !$    call omp_unset_lock(lock(ray_index));
-     !$ endif
      !
      ! Now make next cell the current cell
      !
@@ -6718,9 +6804,8 @@ subroutine walk_cells_scat(params,taupath,ener,inu,arrived,ispecc,ierror)
   doubleprecision :: axi(1:2,1:3),Ebk,Qbk,Ubk,Vbk
   doubleprecision :: nvec_orig(1:3),svec_orig(1:3),levent
   doubleprecision :: xbk,ybk,cosphievent,sinphievent
-  doubleprecision :: deltaphi,cosdphi,sindphi
-  integer :: idirs
-  !$ logical::continue
+  doubleprecision :: deltaphi,cosdphi,sindphi,scatsrc_add
+  integer :: idirs,istokes
   !
   ! Reset
   !
@@ -6791,20 +6876,18 @@ subroutine walk_cells_scat(params,taupath,ener,inu,arrived,ispecc,ierror)
   ok = .true.
   do while(ok)
      !
-     ! OpenMP Parallellization: Lock this cell (and only continue when succesfully locked)
+     ! For cell photon statistics, increase the counter
      !
-     !$ continue=.true.
-     !$ if(ray_index .gt. 0)then
-     !$    do while(.NOT. omp_test_lock(lock(ray_index)))
-     !$       if(continue)then
-     !$omp atomic
-     !$          conflict_counter=conflict_counter+1
-     !$          continue=.false.
-     !$       end if
-     !$    end do
-     !$ end if
-     !
-     ! Do some safety checks
+     if(params%debug_write_stats.ne.0) then
+        if(ray_index.ge.1) then
+           !$OMP CRITICAL (mc_stats_crit)
+           if(mc_iphotcurr.gt.mc_ilastphot(ray_index)) then
+              mc_iphotcount(ray_index) = mc_iphotcount(ray_index) + 1
+              mc_ilastphot(ray_index)  = mc_iphotcurr
+           endif
+           !$OMP END CRITICAL (mc_stats_crit)
+        endif
+     endif
      !
      if(debug_check_all.eq.1) then
         if(ray_index.ge.1) then
@@ -6864,10 +6947,12 @@ subroutine walk_cells_scat(params,taupath,ener,inu,arrived,ispecc,ierror)
      !
      if(params%debug_write_stats.ne.0) then
         if(ray_index.ge.1) then
+           !$OMP CRITICAL (mc_stats_crit)
            if(mc_iphotcurr.gt.mc_ilastphot(ray_index)) then
               mc_iphotcount(ray_index) = mc_iphotcount(ray_index) + 1
               mc_ilastphot(ray_index)  = mc_iphotcurr
            endif
+           !$OMP END CRITICAL (mc_stats_crit)
         endif
      endif
      !
@@ -6924,12 +7009,6 @@ subroutine walk_cells_scat(params,taupath,ener,inu,arrived,ispecc,ierror)
      ! If error, return
      !
      if(ierror.ne.0) then
-        !
-        ! OpenMP Parallellization: Release lock on this cell
-        !
-        !$ if(ray_index .ge. 1 )then
-        !$    call omp_unset_lock(lock(ray_index));
-        !$ endif
         return
      endif
      !
@@ -7027,6 +7106,7 @@ subroutine walk_cells_scat(params,taupath,ener,inu,arrived,ispecc,ierror)
               ! Isotropic scattering: simply add the source term
               !
               scatsrc0 = dtauscat * enerav / ( cellvolume(ray_index) * 12.566371d0 )
+              !$OMP ATOMIC UPDATE
               mcscat_scatsrc_iquv(ray_inu,ray_index,1,1) =                            &
                       mcscat_scatsrc_iquv(ray_inu,ray_index,1,1) + scatsrc0
            elseif((scattering_mode.eq.2).or.(scattering_mode.eq.3)) then
@@ -7052,9 +7132,11 @@ subroutine walk_cells_scat(params,taupath,ener,inu,arrived,ispecc,ierror)
                        dum       = dum + mcscat_phasefunc(idir,ispec) *           &
                                          alpha_s(ispec) / alpha_s_tot
                     enddo
+                    scatsrc_add = scatsrc0 * dum
+                    !$OMP ATOMIC UPDATE
                     mcscat_scatsrc_iquv(ray_inu,ray_index,1,idir) =      &
                          mcscat_scatsrc_iquv(ray_inu,ray_index,1,idir) + &
-                         scatsrc0 * dum
+                         scatsrc_add
                  enddo
               else
                  !
@@ -7090,9 +7172,11 @@ subroutine walk_cells_scat(params,taupath,ener,inu,arrived,ispecc,ierror)
                     dum       = dum + mcscat_phasefunc(1,ispec) *          &
                                       alpha_s(ispec) / alpha_s_tot
                  enddo
+                 scatsrc_add = scatsrc0 * dum
+                 !$OMP ATOMIC UPDATE
                  mcscat_scatsrc_iquv(ray_inu,ray_index,1,1) =      &
                       mcscat_scatsrc_iquv(ray_inu,ray_index,1,1) + &
-                      scatsrc0 * dum
+                      scatsrc_add
               endif
            elseif(scattering_mode.eq.4) then
               !
@@ -7145,10 +7229,13 @@ subroutine walk_cells_scat(params,taupath,ener,inu,arrived,ispecc,ierror)
                       zmatrix(:,ray_inu,5,ispec),                   &
                       zmatrix(:,ray_inu,6,ispec),                   &
                       src4)
-                 mcscat_scatsrc_iquv(ray_inu,ray_index,1:4,1) =      &
-                      mcscat_scatsrc_iquv(ray_inu,ray_index,1:4,1) + &
-                      dustdens(ispec,ray_index) * src4(1:4) * dss /  &
-                      cellvolume(ray_index)
+                 scatsrc_add = dustdens(ispec,ray_index) * dss / cellvolume(ray_index)
+                 do istokes=1,4
+                    !$OMP ATOMIC UPDATE
+                    mcscat_scatsrc_iquv(ray_inu,ray_index,istokes,1) =      &
+                         mcscat_scatsrc_iquv(ray_inu,ray_index,istokes,1) + &
+                         src4(istokes) * scatsrc_add
+                 enddo
               enddo
               !
            elseif(scattering_mode.eq.5) then
@@ -7243,10 +7330,13 @@ subroutine walk_cells_scat(params,taupath,ener,inu,arrived,ispecc,ierror)
                          zmatrix(:,ray_inu,5,ispec),                   &
                          zmatrix(:,ray_inu,6,ispec),                   &
                          src4)
-                    mcscat_scatsrc_iquv(ray_inu,ray_index,1:4,idirs) =      &
-                         mcscat_scatsrc_iquv(ray_inu,ray_index,1:4,idirs) + &
-                         dustdens(ispec,ray_index) * src4(1:4) * dss /      &
-                         cellvolume(ray_index)
+                    scatsrc_add = dustdens(ispec,ray_index) * dss / cellvolume(ray_index)
+                    do istokes=1,4
+                       !$OMP ATOMIC UPDATE
+                       mcscat_scatsrc_iquv(ray_inu,ray_index,istokes,idirs) =      &
+                            mcscat_scatsrc_iquv(ray_inu,ray_index,istokes,idirs) + &
+                            src4(istokes) * scatsrc_add
+                    enddo
                  enddo
                  !
                  ! If 2-D axisymmetric anisotropic scattering mode,
@@ -7310,8 +7400,13 @@ subroutine walk_cells_scat(params,taupath,ener,inu,arrived,ispecc,ierror)
            if(dtauscat.lt.0.d0) stop 488       ! Trivial test (can be removed)
            dss   = dtauscat / alpha_s_tot
            mnint = dss * enerav / ( cellvolume(ray_index) * 12.566371d0 )
-           mcscat_meanint(ray_inu,ray_index) =                            &
-                mcscat_meanint(ray_inu,ray_index) + mnint
+           if(use_meanint_thr) then
+              mcscat_meanint_thr(ray_index,id) = mcscat_meanint_thr(ray_index,id) + mnint
+           else
+              !$OMP ATOMIC UPDATE
+              mcscat_meanint(ray_inu,ray_index) =                            &
+                   mcscat_meanint(ray_inu,ray_index) + mnint
+           endif
         endif
         endif ! This endif is for the selectscat analysis stuff (normally not important)
         !
@@ -7373,12 +7468,6 @@ subroutine walk_cells_scat(params,taupath,ener,inu,arrived,ispecc,ierror)
         ! handle the scattering or absorption event
         !
         ok=.false.
-        !
-        ! OpenMP Parallellization: Release lock on this cell
-        !
-        !$ if(ray_index .ge. 1 )then
-        !$    call omp_unset_lock(lock(ray_index));
-        !$ endif
         return
         !
      endif
@@ -7431,6 +7520,7 @@ subroutine walk_cells_scat(params,taupath,ener,inu,arrived,ispecc,ierror)
               ! Isotropic scattering: simply add the source term
               !
               scatsrc0 = dtau * enerav / ( cellvolume(ray_index) * 12.566371d0 )
+              !$OMP ATOMIC UPDATE
               mcscat_scatsrc_iquv(ray_inu,ray_index,1,1) =                            &
                       mcscat_scatsrc_iquv(ray_inu,ray_index,1,1) + scatsrc0
            elseif((scattering_mode.eq.2).or.(scattering_mode.eq.3)) then
@@ -7449,9 +7539,11 @@ subroutine walk_cells_scat(params,taupath,ener,inu,arrived,ispecc,ierror)
                        dum       = dum + mcscat_phasefunc(idir,ispec) *           &
                                          alpha_s(ispec) / alpha_s_tot
                     enddo
+                    scatsrc_add = scatsrc0 * dum
+                    !$OMP ATOMIC UPDATE
                     mcscat_scatsrc_iquv(ray_inu,ray_index,1,idir) =      &
                          mcscat_scatsrc_iquv(ray_inu,ray_index,1,idir) + &
-                         scatsrc0 *dum
+                         scatsrc_add
                  enddo
               else
                  !
@@ -7487,9 +7579,11 @@ subroutine walk_cells_scat(params,taupath,ener,inu,arrived,ispecc,ierror)
                     dum       = dum + mcscat_phasefunc(1,ispec) *          &
                                       alpha_s(ispec) / alpha_s_tot
                  enddo
+                 scatsrc_add = scatsrc0 * dum
+                 !$OMP ATOMIC UPDATE
                  mcscat_scatsrc_iquv(ray_inu,ray_index,1,1) =      &
                       mcscat_scatsrc_iquv(ray_inu,ray_index,1,1) + &
-                      scatsrc0 * dum
+                      scatsrc_add
               endif
            elseif(scattering_mode.eq.4) then
               !
@@ -7531,10 +7625,13 @@ subroutine walk_cells_scat(params,taupath,ener,inu,arrived,ispecc,ierror)
                       zmatrix(:,ray_inu,5,ispec),                   &
                       zmatrix(:,ray_inu,6,ispec),                   &
                       src4)
-                 mcscat_scatsrc_iquv(ray_inu,ray_index,1:4,1) =      &
-                      mcscat_scatsrc_iquv(ray_inu,ray_index,1:4,1) + &
-                      dustdens(ispec,ray_index) * src4(1:4) * ds /   &
-                      cellvolume(ray_index)
+                 scatsrc_add = dustdens(ispec,ray_index) * ds / cellvolume(ray_index)
+                 do istokes=1,4
+                    !$OMP ATOMIC UPDATE
+                    mcscat_scatsrc_iquv(ray_inu,ray_index,istokes,1) =      &
+                         mcscat_scatsrc_iquv(ray_inu,ray_index,istokes,1) + &
+                         src4(istokes) * scatsrc_add
+                 enddo
               enddo
               !
            elseif(scattering_mode.eq.5) then
@@ -7625,10 +7722,13 @@ subroutine walk_cells_scat(params,taupath,ener,inu,arrived,ispecc,ierror)
                          zmatrix(:,ray_inu,5,ispec),                   &
                          zmatrix(:,ray_inu,6,ispec),                   &
                          src4)
-                    mcscat_scatsrc_iquv(ray_inu,ray_index,1:4,idirs) =      &
-                         mcscat_scatsrc_iquv(ray_inu,ray_index,1:4,idirs) + &
-                         dustdens(ispec,ray_index) * src4(1:4) * ds /       &
-                         cellvolume(ray_index)
+                    scatsrc_add = dustdens(ispec,ray_index) * ds / cellvolume(ray_index)
+                    do istokes=1,4
+                       !$OMP ATOMIC UPDATE
+                       mcscat_scatsrc_iquv(ray_inu,ray_index,istokes,idirs) =      &
+                            mcscat_scatsrc_iquv(ray_inu,ray_index,istokes,idirs) + &
+                            src4(istokes) * scatsrc_add
+                    enddo
                  enddo
                  !
                  ! If 2-D axisymmetric anisotropic scattering mode,
@@ -7673,8 +7773,13 @@ subroutine walk_cells_scat(params,taupath,ener,inu,arrived,ispecc,ierror)
         !
         if(allocated(mcscat_meanint)) then
            mnint = ds * enerav / ( cellvolume(ray_index) * 12.566371d0 )
-           mcscat_meanint(ray_inu,ray_index) =                            &
-                mcscat_meanint(ray_inu,ray_index) + mnint
+           if(use_meanint_thr) then
+              mcscat_meanint_thr(ray_index,id) = mcscat_meanint_thr(ray_index,id) + mnint
+           else
+              !$OMP ATOMIC UPDATE
+              mcscat_meanint(ray_inu,ray_index) =                            &
+                   mcscat_meanint(ray_inu,ray_index) + mnint
+           endif
         endif
         endif ! This endif is for the selectscat analysis stuff (normally not important)
         !
@@ -7705,12 +7810,6 @@ subroutine walk_cells_scat(params,taupath,ener,inu,arrived,ispecc,ierror)
      ! Increase the tau
      !
      tau = tau + dtau
-     !
-     ! OpenMP Parallellization: Release lock on this cell
-     !
-     !$ if(ray_index .ge. 1 )then
-     !$    call omp_unset_lock(lock(ray_index));
-     !$ endif
      !
      ! Now make next cell the current cell
      !
@@ -8069,7 +8168,9 @@ subroutine do_absorption_event(params,iqactive,ierror)
   integer :: ispec
   doubleprecision :: cumen,tempav,rn,fracquant,alpha_a_nu
   doubleprecision :: dum,dum1,dum2,rhodusttot,entotal
-  logical :: calctemp
+  logical :: calctemp,cell_locked
+  !
+  cell_locked = .false.
   !
   if(freq_dnu(1).eq.0.d0) stop 32222
   !
@@ -8230,13 +8331,8 @@ subroutine do_absorption_event(params,iqactive,ierror)
      ! OpenMP Parallellization: Lock this cell (and only continue when succesfully locked)
      !
      !$ if(ray_index .gt. 0)then
-     !!$ continue=.true.
-     !$ do while(.NOT. omp_test_lock(lock(ray_index)))
-     !!$ if(continue)then
-     !!$ conflict_counter=conflict_counter+1
-     !!$ continue=.false.
-     !!$ end if
-     !$ end do
+     !$    call omp_set_lock(lock(ray_index))
+     !$    cell_locked = .true.
      !$ end if
      !
      if(params%itempdecoup.eq.1) then
@@ -8312,8 +8408,9 @@ subroutine do_absorption_event(params,iqactive,ierror)
   !
   ! OpenMP Parallellization: Release lock on this cell
   !
-  !$ if(ray_index .ge. 1 )then
-  !$    call omp_unset_lock(lock(ray_index));
+  !$ if(cell_locked) then
+  !$    call omp_unset_lock(lock(ray_index))
+  !$    cell_locked = .false.
   !$ endif
   !
   ! Now reset the iqactive, since from now on all the events for
