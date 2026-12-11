@@ -211,6 +211,8 @@ double precision, allocatable :: mcscat_meanint(:,:)
 double precision, allocatable :: mcscat_meanint_thr(:,:)
 logical :: use_meanint_thr = .false.
 integer :: nthreads_meanint = 0
+double precision, allocatable :: mcscat_alpha_as(:,:)
+logical :: use_precomp_alpha = .false.
 !
 ! The array of the thermal emissivity
 !
@@ -1198,6 +1200,8 @@ subroutine montecarlo_partial_cleanup()
   if(allocated(mcscat_meanint_thr)) deallocate(mcscat_meanint_thr)
   use_meanint_thr = .false.
   nthreads_meanint = 0
+  if(allocated(mcscat_alpha_as)) deallocate(mcscat_alpha_as)
+  use_precomp_alpha = .false.
   if(allocated(mc_cumulthermemis)) deallocate(mc_cumulthermemis)
   if(allocated(mc_stellarsrc_templates)) deallocate(mc_stellarsrc_templates)
   if(allocated(mc_energy_stars)) deallocate(mc_energy_stars)
@@ -2851,6 +2855,7 @@ subroutine do_monte_carlo_scattering(params,ierror,resetseed,scatsrc,meanint)
   type(mc_params) :: params
   integer :: ierror,ierrpriv,inu
   doubleprecision :: ener,lumtotinv,temp,freq,fact,dum
+  doubleprecision :: aa_sum,as_sum,inv4piv
   doubleprecision :: frac
   logical :: ievenodd
   logical,optional :: resetseed
@@ -3025,6 +3030,17 @@ subroutine do_monte_carlo_scattering(params,ierror,resetseed,scatsrc,meanint)
   !write(stdo,*) 'Starting scattering Monte Carlo simulation....'
   !call flush(stdo)
   !
+  ! Optionally allocate precomputed per-wavelength opacity sums for mcmono
+  ! (saves streaming dustdens(1:dust_nr_species, ray_index) on every cell step).
+  !
+  use_precomp_alpha = .false.
+  if(compute_meanint) then
+     allocate(mcscat_alpha_as(1:2,1:nrcells),STAT=ierr)
+     if(ierr.eq.0) then
+        use_precomp_alpha = .true.
+     endif
+  endif
+  !
   ! Optionally allocate lock-free per-thread mean-intensity accumulation buffer
   ! for OpenMP mcmono runs (max 16 GiB).
   !
@@ -3066,6 +3082,20 @@ subroutine do_monte_carlo_scattering(params,ierror,resetseed,scatsrc,meanint)
      ! Determine the luminosity of the star(s) in all these wavelength bins
      !
      call montecarlo_compute_freqdep_luminosities(params,mc_frequencies(inu))
+     if(use_precomp_alpha) then
+        !$OMP PARALLEL DO PRIVATE(icell,ispec,aa_sum,as_sum) SCHEDULE(static)
+        do icell=1,nrcells
+           aa_sum = 0.d0
+           as_sum = 0.d0
+           do ispec=1,dust_nr_species
+              aa_sum = aa_sum + (dustdens(ispec,icell) * kappa_a(inu,ispec) + 1d-99)
+              as_sum = as_sum + (dustdens(ispec,icell) * kappa_s(inu,ispec) + 1d-99)
+           enddo
+           mcscat_alpha_as(1,icell) = aa_sum
+           mcscat_alpha_as(2,icell) = as_sum
+        enddo
+        !$OMP END PARALLEL DO
+     endif
      !
      ! Compute the energy per photon package
      ! 
@@ -3371,14 +3401,25 @@ subroutine do_monte_carlo_scattering(params,ierror,resetseed,scatsrc,meanint)
   endif
   !$OMP END PARALLEL
   if(use_meanint_thr) then
-     !$OMP PARALLEL DO PRIVATE(icell,ithr,dum) SCHEDULE(static)
+     !$OMP PARALLEL DO PRIVATE(icell,ithr,dum,inv4piv) SCHEDULE(static)
      do icell=1,nrcells
         dum = 0.d0
         do ithr=0,nthreads_meanint-1
            dum = dum + mcscat_meanint_thr(icell,ithr)
            mcscat_meanint_thr(icell,ithr) = 0.d0
         enddo
-        mcscat_meanint(inu,icell) = mcscat_meanint(inu,icell) + dum
+        if(use_precomp_alpha) then
+           inv4piv = 1.d0 / (cellvolume(icell) * 12.566371d0)
+           mcscat_meanint(inu,icell) = mcscat_meanint(inu,icell) + dum * inv4piv
+        else
+           mcscat_meanint(inu,icell) = mcscat_meanint(inu,icell) + dum
+        endif
+     enddo
+     !$OMP END PARALLEL DO
+  elseif(compute_meanint.and.use_precomp_alpha) then
+     !$OMP PARALLEL DO PRIVATE(icell) SCHEDULE(static)
+     do icell=1,nrcells
+        mcscat_meanint(inu,icell) = mcscat_meanint(inu,icell) / (cellvolume(icell) * 12.566371d0)
      enddo
      !$OMP END PARALLEL DO
   endif
@@ -3397,12 +3438,16 @@ subroutine do_monte_carlo_scattering(params,ierror,resetseed,scatsrc,meanint)
       if(allocated(mcscat_meanint_thr)) deallocate(mcscat_meanint_thr)
       use_meanint_thr = .false.
       nthreads_meanint = 0
+      if(allocated(mcscat_alpha_as)) deallocate(mcscat_alpha_as)
+      use_precomp_alpha = .false.
       return
   endif
   enddo
   if(allocated(mcscat_meanint_thr)) deallocate(mcscat_meanint_thr)
   use_meanint_thr = .false.
   nthreads_meanint = 0
+  if(allocated(mcscat_alpha_as)) deallocate(mcscat_alpha_as)
+  use_precomp_alpha = .false.
   !
   ! If the optically very thick cells are skipped as sources of photons,
   ! then also make their scattering source functions equal to the planck
@@ -6477,19 +6522,6 @@ subroutine walk_cells_thermal(params,taupath,iqactive,arrived, &
   ok = .true.
   do while(ok)
      !
-     ! OpenMP Parallellization: Lock this cell (and only continue when succesfully locked)
-     !
-     !$ continue=.true.
-     !$ if(ray_index .gt. 0)then
-     !$    do while(.NOT. omp_test_lock(lock(ray_index)))
-     !$       if(continue)then
-     !$omp atomic
-     !$          conflict_counter=conflict_counter+1
-     !$          continue=.false.
-     !$       end if
-     !$    end do
-     !$ end if
-     !
      ! For cell photon statistics, increase the counter
      !
      if(params%debug_write_stats.ne.0) then
@@ -6749,7 +6781,9 @@ subroutine walk_cells_thermal(params,taupath,iqactive,arrived, &
            if(amr_tree_present) then
               amrray_cell => amr_index_to_leaf(ray_index)%link
            else
-              call amr_regular_get_ixyz(ray_index,amrray_ix_curr,amrray_iy_curr,amrray_iz_curr)
+              amrray_ix_curr = amrray_ix_next
+              amrray_iy_curr = amrray_iy_next
+              amrray_iz_curr = amrray_iz_next
            endif
         else
            nullify(amrray_cell)
@@ -7033,22 +7067,30 @@ subroutine walk_cells_scat(params,taupath,ener,inu,arrived,ispecc,ierror)
      !       all opacities to make sure that they are non-zero.
      !
      if(ray_index.ge.1) then
-        alpha_a_tot = 0.d0
-        alpha_s_tot = 0.d0
-        do ispec=1,dust_nr_species
-           alpha_a(ispec) = dustdens(ispec,ray_index) * &
-                            kappa_a(ray_inu,ispec) + 1d-99
-           alpha_s(ispec) = dustdens(ispec,ray_index) * &
-                            kappa_s(ray_inu,ispec) + 1d-99
-           alpha_a_tot    = alpha_a_tot + alpha_a(ispec)
-           alpha_s_tot    = alpha_s_tot + alpha_s(ispec)
-        enddo
-        dtau      = alpha_s_tot * ds
+        if(use_precomp_alpha) then
+           alpha_a_tot = mcscat_alpha_as(1,ray_index)
+           alpha_s_tot = mcscat_alpha_as(2,ray_index)
+           dtau        = alpha_s_tot * ds
+        else
+           alpha_a_tot = 0.d0
+           alpha_s_tot = 0.d0
+           do ispec=1,dust_nr_species
+              alpha_a(ispec) = dustdens(ispec,ray_index) * &
+                               kappa_a(ray_inu,ispec) + 1d-99
+              alpha_s(ispec) = dustdens(ispec,ray_index) * &
+                               kappa_s(ray_inu,ispec) + 1d-99
+              alpha_a_tot    = alpha_a_tot + alpha_a(ispec)
+              alpha_s_tot    = alpha_s_tot + alpha_s(ispec)
+           enddo
+           dtau      = alpha_s_tot * ds
+        endif
      else
-        do ispec=1,dust_nr_species
-           alpha_a(ispec) = 0.d0
-           alpha_s(ispec) = 0.d0
-        enddo
+        if(.not.use_precomp_alpha) then
+           do ispec=1,dust_nr_species
+              alpha_a(ispec) = 0.d0
+              alpha_s(ispec) = 0.d0
+           enddo
+        endif
         alpha_a_tot = 0.d0
         alpha_s_tot = 0.d0
         dtau        = 0.d0
@@ -7070,7 +7112,8 @@ subroutine walk_cells_scat(params,taupath,ener,inu,arrived,ispecc,ierror)
         ! (1-exp(-dtauabs))/dtauabs.
         !
         dtauscat = taupath-tau
-        dtauabs  = dtauscat * alpha_a_tot / alpha_s_tot
+        dss      = dtauscat / alpha_s_tot
+        dtauabs  = dss * alpha_a_tot
         xptauabs = exp(-dtauabs)
         if(dtauabs.gt.1d-6) then
            xxtauabs = (1.d0-xptauabs)/dtauabs
@@ -7398,8 +7441,12 @@ subroutine walk_cells_scat(params,taupath,ener,inu,arrived,ispecc,ierror)
            !
            if(alpha_s_tot.eq.0.d0) stop 487    ! Trivial test (can be removed)
            if(dtauscat.lt.0.d0) stop 488       ! Trivial test (can be removed)
-           dss   = dtauscat / alpha_s_tot
-           mnint = dss * enerav / ( cellvolume(ray_index) * 12.566371d0 )
+           if(use_precomp_alpha) then
+              mnint = dss * enerav
+           else
+              dss   = dtauscat / alpha_s_tot
+              mnint = dss * enerav / ( cellvolume(ray_index) * 12.566371d0 )
+           endif
            if(use_meanint_thr) then
               mcscat_meanint_thr(ray_index,id) = mcscat_meanint_thr(ray_index,id) + mnint
            else
@@ -7422,9 +7469,15 @@ subroutine walk_cells_scat(params,taupath,ener,inu,arrived,ispecc,ierror)
         !
         if(scattering_mode.gt.1) then
            alphacum(1) = 0.d0
-           do ispec=1,dust_nr_species
-              alphacum(ispec+1) = alphacum(ispec) + alpha_s(ispec)
-           enddo
+           if(use_precomp_alpha) then
+              do ispec=1,dust_nr_species
+                 alphacum(ispec+1) = alphacum(ispec) + (dustdens(ispec,ray_index) * kappa_s(ray_inu,ispec) + 1d-99)
+              enddo
+           else
+              do ispec=1,dust_nr_species
+                 alphacum(ispec+1) = alphacum(ispec) + alpha_s(ispec)
+              enddo
+           endif
            if(alphacum(dust_nr_species+1).le.0.d0) stop 2244
            do ispec=1,dust_nr_species
               alphacum(ispec) = alphacum(ispec) / alphacum(dust_nr_species+1)
@@ -7484,7 +7537,11 @@ subroutine walk_cells_scat(params,taupath,ener,inu,arrived,ispecc,ierror)
         ! MAJOR BUGFIX 18.01.10:
         !
         dtauscat = dtau
-        dtauabs  = dtauscat * alpha_a_tot / alpha_s_tot
+        if(use_precomp_alpha) then
+           dtauabs = alpha_a_tot * ds
+        else
+           dtauabs = dtauscat * alpha_a_tot / alpha_s_tot
+        endif
         xptauabs = exp(-dtauabs)
         if(dtauabs.gt.1d-6) then
            xxtauabs = (1.d0-xptauabs)/dtauabs
@@ -7772,7 +7829,11 @@ subroutine walk_cells_scat(params,taupath,ener,inu,arrived,ispecc,ierror)
         !       energy over this ray element, enerav.
         !
         if(allocated(mcscat_meanint)) then
-           mnint = ds * enerav / ( cellvolume(ray_index) * 12.566371d0 )
+           if(use_precomp_alpha) then
+              mnint = ds * enerav
+           else
+              mnint = ds * enerav / ( cellvolume(ray_index) * 12.566371d0 )
+           endif
            if(use_meanint_thr) then
               mcscat_meanint_thr(ray_index,id) = mcscat_meanint_thr(ray_index,id) + mnint
            else
@@ -7829,7 +7890,9 @@ subroutine walk_cells_scat(params,taupath,ener,inu,arrived,ispecc,ierror)
            if(amr_tree_present) then
               amrray_cell => amr_index_to_leaf(ray_index)%link
            else
-              call amr_regular_get_ixyz(ray_index,amrray_ix_curr,amrray_iy_curr,amrray_iz_curr)
+              amrray_ix_curr = amrray_ix_next
+              amrray_iy_curr = amrray_iy_next
+              amrray_iz_curr = amrray_iz_next
            endif
         else
            nullify(amrray_cell)
@@ -8078,7 +8141,9 @@ subroutine walk_cells_optical_depth(params,lenpath,inu,tau)
            if(amr_tree_present) then
               amrray_cell => amr_index_to_leaf(ray_index)%link
            else
-              call amr_regular_get_ixyz(ray_index,amrray_ix_curr,amrray_iy_curr,amrray_iz_curr)
+              amrray_ix_curr = amrray_ix_next
+              amrray_iy_curr = amrray_iy_next
+              amrray_iz_curr = amrray_iz_next
            endif
         else
            nullify(amrray_cell)

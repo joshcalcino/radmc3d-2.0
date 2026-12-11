@@ -2,7 +2,14 @@ SRC = .
 #SRC = /Users/cornelisdullemond/science/prog/radmc-3d/version_2.0/src
 
 # Optimize
-OPTIM = -O2 -fopenmp
+UNAME_S := $(shell uname -s)
+UNAME_M := $(shell uname -m)
+ifeq ($(UNAME_S)-$(UNAME_M),Darwin-arm64)
+  ARCH_FLAGS ?= -mcpu=native
+else
+  ARCH_FLAGS ?= -march=native
+endif
+OPTIM = -O3 -fno-math-errno -flto -ffat-lto-objects $(ARCH_FLAGS) -fopenmp
 # OPTIM = -O2 
 
 # The system defines used in executing make

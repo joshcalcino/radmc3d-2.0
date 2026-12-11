@@ -98,6 +98,13 @@ doubleprecision, allocatable :: amrray_finegrid_sinp1(:,:)
 doubleprecision, allocatable :: amrray_finegrid_sinp2(:,:)
 doubleprecision, allocatable :: amrray_finegrid_cosp1(:,:)
 doubleprecision, allocatable :: amrray_finegrid_cosp2(:,:)
+doubleprecision, allocatable :: amrray_finegrid_cost_lo(:,:)
+doubleprecision, allocatable :: amrray_finegrid_cost_hi(:,:)
+doubleprecision, allocatable :: amrray_finegrid_sinp1_lo(:,:)
+doubleprecision, allocatable :: amrray_finegrid_cosp1_lo(:,:)
+doubleprecision, allocatable :: amrray_finegrid_sinp2_hi(:,:)
+doubleprecision, allocatable :: amrray_finegrid_cosp2_hi(:,:)
+logical, allocatable :: amrray_finegrid_phi_fast(:,:)
 
 doubleprecision :: amrray_sint1,amrray_sint2,amrray_cost1,amrray_cost2
 doubleprecision :: amrray_sinp1,amrray_sinp2,amrray_cosp1,amrray_cosp2
@@ -159,7 +166,7 @@ implicit none
 logical :: selfcheck,ok
 logical,optional :: eqmirror
 integer :: i,ib,ierr,nn,ilevel
-doubleprecision :: theta1,theta2,phi1,phi2
+doubleprecision :: theta1,theta2,phi1,phi2,t_min,t_max,p_min,p_max
 !
 ! Translate the complex amr_coordsystem into a simple:
 !   0 = Cartesian
@@ -542,6 +549,41 @@ if(amrray_icoord.eq.1) then
       write(stdo,*) 'ERROR in AMRRay Module: Could not allocate amrray_finegrid_cosp2 array'
       stop 
    endif
+   allocate(amrray_finegrid_cost_lo(1:amr_nxyzfmax,0:amr_levelmax),STAT=ierr)
+   if(ierr.ne.0) then
+      write(stdo,*) 'ERROR in AMRRay Module: Could not allocate amrray_finegrid_cost_lo array'
+      stop 
+   endif
+   allocate(amrray_finegrid_cost_hi(1:amr_nxyzfmax,0:amr_levelmax),STAT=ierr)
+   if(ierr.ne.0) then
+      write(stdo,*) 'ERROR in AMRRay Module: Could not allocate amrray_finegrid_cost_hi array'
+      stop 
+   endif
+   allocate(amrray_finegrid_sinp1_lo(1:amr_nxyzfmax,0:amr_levelmax),STAT=ierr)
+   if(ierr.ne.0) then
+      write(stdo,*) 'ERROR in AMRRay Module: Could not allocate amrray_finegrid_sinp1_lo array'
+      stop 
+   endif
+   allocate(amrray_finegrid_cosp1_lo(1:amr_nxyzfmax,0:amr_levelmax),STAT=ierr)
+   if(ierr.ne.0) then
+      write(stdo,*) 'ERROR in AMRRay Module: Could not allocate amrray_finegrid_cosp1_lo array'
+      stop 
+   endif
+   allocate(amrray_finegrid_sinp2_hi(1:amr_nxyzfmax,0:amr_levelmax),STAT=ierr)
+   if(ierr.ne.0) then
+      write(stdo,*) 'ERROR in AMRRay Module: Could not allocate amrray_finegrid_sinp2_hi array'
+      stop 
+   endif
+   allocate(amrray_finegrid_cosp2_hi(1:amr_nxyzfmax,0:amr_levelmax),STAT=ierr)
+   if(ierr.ne.0) then
+      write(stdo,*) 'ERROR in AMRRay Module: Could not allocate amrray_finegrid_cosp2_hi array'
+      stop 
+   endif
+   allocate(amrray_finegrid_phi_fast(1:amr_nxyzfmax,0:amr_levelmax),STAT=ierr)
+   if(ierr.ne.0) then
+      write(stdo,*) 'ERROR in AMRRay Module: Could not allocate amrray_finegrid_phi_fast array'
+      stop 
+   endif
    !
    ! Pre-compute sin(theta) and cos(theta) for grid edges.
    !
@@ -616,6 +658,15 @@ if(amrray_icoord.eq.1) then
             amrray_finegrid_sintsq2(i,ilevel) = 0.d0
             amrray_finegrid_costsq2(i,ilevel) = -1.d0
          endif
+         if(amr_ydim.eq.1) then
+            t_min = amr_finegrid_xi(i,2,ilevel)
+            t_max = amr_finegrid_xi(i+1,2,ilevel)
+            amrray_finegrid_cost_hi(i,ilevel) = cos(max(0.d0, t_min - tol))
+            amrray_finegrid_cost_lo(i,ilevel) = cos(min(pi, t_max + tol))
+         else
+            amrray_finegrid_cost_hi(i,ilevel) = 1.d0
+            amrray_finegrid_cost_lo(i,ilevel) = -1.d0
+         endif
       enddo
       !
       ! Do the loop over phi
@@ -638,6 +689,17 @@ if(amrray_icoord.eq.1) then
          amrray_finegrid_sinp2(i,ilevel)   = sin(phi2)
          amrray_finegrid_cosp1(i,ilevel)   = cos(phi1)
          amrray_finegrid_cosp2(i,ilevel)   = cos(phi2)
+         if(amr_zdim.eq.1) then
+            p_min = phi1 - tol
+            p_max = phi2 + tol
+            amrray_finegrid_sinp1_lo(i,ilevel) = sin(p_min)
+            amrray_finegrid_cosp1_lo(i,ilevel) = cos(p_min)
+            amrray_finegrid_sinp2_hi(i,ilevel) = sin(p_max)
+            amrray_finegrid_cosp2_hi(i,ilevel) = cos(p_max)
+            amrray_finegrid_phi_fast(i,ilevel) = ((p_max - p_min) .lt. pi)
+         else
+            amrray_finegrid_phi_fast(i,ilevel) = .false.
+         endif
       enddo
    enddo
    !
@@ -2760,7 +2822,7 @@ doubleprecision :: axi(1:2,1:3),bxi(1:2,1:3)
 doubleprecision :: angvec(1:3),sinang
 !
 doubleprecision :: fact,xt,yt,zt,dummy,ds_r1,ds_r2,ds_t1,ds_t2,ds_p1,ds_p2
-integer :: idy,idz,ix,iy,iz,iddr,ilr,idir
+integer :: idy,idz,ix,iy,iz,iddr,ilr,idir,iy_chk,iz_chk,ilvl_chk
 !integer :: idx
 doubleprecision :: r02,r0,rc0,theta0,phi0,cross_ds,ct2,st2,det,r002,r00
 doubleprecision :: s00,sdet,sgnz,x00,y00,z00,x00dotdir,x0dotdir
@@ -2830,6 +2892,7 @@ endif
 !
 arrived  = .false.
 crossequator = .false.
+ray_ds = 0.d0
 ds_sphere0 = 1d99
 amrray_ispherehit = 0
 amrray_icross = 0
@@ -2858,33 +2921,9 @@ endif
 !zbk = ray_cart_z
 !!######################################
 !
-! Determine location in (r,theta,phi)
-! Note: phi in [0,2*pi], theta in [0,pi]. Possibly mirror in theta=pi/2.
-! Note: most of this is only necessary for self-checking, but if the
-! amrray_cell is not associated, then we need all this nevertheless
+! Determine r0^2 (only compute full spherical angles when entering from vacuum/unknown cell)
 !
 r02    = ray_cart_x*ray_cart_x + ray_cart_y*ray_cart_y + ray_cart_z*ray_cart_z
-r0     = sqrt(r02)
-theta0 = acos(ray_cart_z/(r0+1d-199))
-if(ray_cart_x.eq.0.d0) then
-   if(ray_cart_y.ge.0.d0) then
-      phi0   = pihalf
-   else
-      phi0   = 3.d0*pihalf 
-   endif
-else
-   phi0   = atan(ray_cart_y/ray_cart_x)
-   if(ray_cart_x.gt.0.d0) then
-      if(ray_cart_y.lt.0.d0) then
-         phi0   = phi0 + twopi
-      endif
-   else
-      phi0   = phi0 + pi
-   endif
-endif
-!################################
-if((phi0.lt.0.d0).or.(phi0.gt.twopi)) stop 1309
-!################################
 !
 ! If cell index = 0, then go look for the cell, else simply link to the cell
 !
@@ -2909,9 +2948,14 @@ if(ray_indexcurr.gt.0) then
       enddo
    else
       !
-      ! If we have a regular grid, then find the amrray_ix_curr, amrray_iy_curr, amrray_iz_curr
+      ! If we have a regular grid, reuse tracked (ix,iy,iz) when valid
       !
-      call amr_regular_get_ixyz(ray_indexcurr,amrray_ix_curr,amrray_iy_curr,amrray_iz_curr)
+      if((amrray_ix_curr.le.0).or.(amrray_ix_curr.gt.amr_grid_nx).or. &
+         (amrray_iy_curr.le.0).or.(amrray_iy_curr.gt.amr_grid_ny).or. &
+         (amrray_iz_curr.le.0).or.(amrray_iz_curr.gt.amr_grid_nz).or. &
+         ((amrray_ix_curr + ((amrray_iy_curr-1)+(amrray_iz_curr-1)*amr_grid_ny)*amr_grid_nx).ne.ray_indexcurr)) then
+         call amr_regular_get_ixyz(ray_indexcurr,amrray_ix_curr,amrray_iy_curr,amrray_iz_curr)
+      endif
       axi(1,1) = amr_finegrid_xi(amrray_ix_curr,1,0)
       axi(2,1) = amr_finegrid_xi(amrray_ix_curr+1,1,0)
       axi(1,2) = amr_finegrid_xi(amrray_iy_curr,2,0)
@@ -2919,22 +2963,8 @@ if(ray_indexcurr.gt.0) then
       axi(1,3) = amr_finegrid_xi(amrray_iz_curr,3,0)
       axi(2,3) = amr_finegrid_xi(amrray_iz_curr+1,3,0)
    endif
-   !
-   ! Since we computed phi0 from x,y,z, we may have an uncertainty of
-   ! phi0 near the phi0=0,2*pi boundary. Check this.
-   !
-   if((phi0.le.small).or.(phi0.ge.twopi-small)) then
-      !
-      ! Yes, we may have this problem. So check out in which regime
-      ! we are.
-      !
-      if(axi(1,3).eq.0.d0) then
-         phi0=0.d0
-      elseif(axi(2,3).eq.twopi) then
-         phi0=twopi
-      endif
-   endif
 elseif(ray_indexcurr.eq.0) then
+   call amrray_cart_to_rtp(ray_cart_x,ray_cart_y,ray_cart_z,r02,r0,theta0,phi0)
    !
    ! We are outside of a cell
    !
@@ -2943,6 +2973,7 @@ elseif(ray_indexcurr.eq.0) then
    amrray_iy_curr = -1
    amrray_iz_curr = -1
 else
+   call amrray_cart_to_rtp(ray_cart_x,ray_cart_y,ray_cart_z,r02,r0,theta0,phi0)
    !
    ! We do not know, so we must find out ourselves
    !
@@ -4635,20 +4666,40 @@ else
    ! Self-check
    !
    if(amrray_selfcheck) then
-      if((r0>axi(2,1)*oneplust).or.               &
-         (r0<axi(1,1)*oneminust).or.              &
-         (theta0>axi(2,2)+tol).or.              &
-         (theta0<axi(1,2)-tol).or.              &
-         (phi0>axi(2,3)+tol).or.                &
-         (phi0<axi(1,3)-tol)) then
-         write(stdo,*) 'ERROR: Photon outside of cell'
-         write(stdo,*) ray_cart_x,ray_cart_y,ray_cart_z
-         write(stdo,*) ray_cart_dirx,ray_cart_diry,ray_cart_dirz
-         write(stdo,*) r0,theta0,phi0
-         if(amr_tree_present) write(stdo,*) associated(amrray_cell),amrray_cell%id
-         write(stdo,*) axi
-         ierror = 1
-         !stop 1131
+      if(amr_tree_present) then
+         iy_chk   = amrray_cell%ixyzf(2)
+         iz_chk   = amrray_cell%ixyzf(3)
+         ilvl_chk = amrray_cell%level
+      else
+         iy_chk   = amrray_iy_curr
+         iz_chk   = amrray_iz_curr
+         ilvl_chk = 0
+      endif
+      if(.not.amrray_in_spher_cell_fast(ray_cart_x,ray_cart_y,ray_cart_z,r02, &
+                                        axi(1,1),axi(2,1),iy_chk,iz_chk,ilvl_chk)) then
+         call amrray_cart_to_rtp(ray_cart_x,ray_cart_y,ray_cart_z,r02,r0,theta0,phi0)
+         if((phi0.le.small).or.(phi0.ge.twopi-small)) then
+            if(axi(1,3).eq.0.d0) then
+               phi0=0.d0
+            elseif(axi(2,3).eq.twopi) then
+               phi0=twopi
+            endif
+         endif
+         if((r0>axi(2,1)*oneplust).or.               &
+            (r0<axi(1,1)*oneminust).or.              &
+            (theta0>axi(2,2)+tol).or.              &
+            (theta0<axi(1,2)-tol).or.              &
+            (phi0>axi(2,3)+tol).or.                &
+            (phi0<axi(1,3)-tol)) then
+            write(stdo,*) 'ERROR: Photon outside of cell'
+            write(stdo,*) ray_cart_x,ray_cart_y,ray_cart_z
+            write(stdo,*) ray_cart_dirx,ray_cart_diry,ray_cart_dirz
+            write(stdo,*) r0,theta0,phi0
+            if(amr_tree_present) write(stdo,*) associated(amrray_cell),amrray_cell%id
+            write(stdo,*) axi
+            ierror = 1
+            !stop 1131
+         endif
       endif
    endif
    !
@@ -4718,6 +4769,7 @@ else
          topquadrant = .false.
          sgnz        = -1.d0
          if(ray_cart_z.gt.0.d0) then
+            call amrray_cart_to_rtp(ray_cart_x,ray_cart_y,ray_cart_z,r02,r0,theta0,phi0)
             write(stdo,*) 'ERROR in spherical coordinates'
             write(stdo,*) ray_cart_z,axi(1,2),r0,theta0,phi0
             stop 3332
@@ -5053,6 +5105,7 @@ else
       ! but this is accurate enough for the present purpose.
       ! It remains an estimation, though
       !
+      r0 = sqrt(r02)
       angvec(:) = angvec(:) * cross_ds / ( r0 * ( r0 + cross_ds ) )
       !
       ! Calculate the sin(angle)
@@ -5135,6 +5188,7 @@ else
    !
    ! Compute the new position
    !
+   ray_ds     = cross_ds
    ray_cart_x = ray_cart_x + cross_ds * ray_cart_dirx
    ray_cart_y = ray_cart_y + cross_ds * ray_cart_diry
    ray_cart_z = ray_cart_z + cross_ds * ray_cart_dirz
@@ -5501,6 +5555,9 @@ else
                bxi(1,iddr) = amr_finegrid_xi(amrray_nextcell%ixyzf(iddr),iddr,amrray_nextcell%level)
                bxi(2,iddr) = amr_finegrid_xi(amrray_nextcell%ixyzf(iddr)+1,iddr,amrray_nextcell%level)
             enddo
+            iy_chk   = amrray_nextcell%ixyzf(2)
+            iz_chk   = amrray_nextcell%ixyzf(3)
+            ilvl_chk = amrray_nextcell%level
          else
             bxi(1,1) = amr_finegrid_xi(amrray_ix_next,1,0)
             bxi(2,1) = amr_finegrid_xi(amrray_ix_next+1,1,0)
@@ -5508,80 +5565,69 @@ else
             bxi(2,2) = amr_finegrid_xi(amrray_iy_next+1,2,0)
             bxi(1,3) = amr_finegrid_xi(amrray_iz_next,3,0)
             bxi(2,3) = amr_finegrid_xi(amrray_iz_next+1,3,0)
+            iy_chk   = amrray_iy_next
+            iz_chk   = amrray_iz_next
+            ilvl_chk = 0
          endif
          r02    = ray_cart_x*ray_cart_x + ray_cart_y*ray_cart_y + ray_cart_z*ray_cart_z
-         r0     = sqrt(r02)
-         theta0 = acos(ray_cart_z/(r0+1d-199))
-         if(ray_cart_x.eq.0.d0) then
-            if(ray_cart_y.ge.0.d0) then
-               phi0   = pihalf
-            else
-               phi0   = 3.d0*pihalf 
-            endif
-         else
-            phi0   = atan(ray_cart_y/ray_cart_x)
-            if(ray_cart_x.gt.0.d0) then
-               if(ray_cart_y.lt.0.d0) then
-                  phi0   = phi0 + twopi
+         if(.not.amrray_in_spher_cell_fast(ray_cart_x,ray_cart_y,ray_cart_z,r02, &
+                                           bxi(1,1),bxi(2,1),iy_chk,iz_chk,ilvl_chk)) then
+            call amrray_cart_to_rtp(ray_cart_x,ray_cart_y,ray_cart_z,r02,r0,theta0,phi0)
+            if(phi0.le.small) then
+               if(bxi(2,3).eq.twopi) then
+                  phi0=twopi
                endif
-            else
-               phi0   = phi0 + pi
+            elseif(phi0.ge.twopi-small) then
+               if(bxi(1,3).eq.0.d0) then
+                  phi0=0.d0
+               endif
             endif
-         endif
-         if(phi0.le.small) then
-            if(bxi(2,3).eq.twopi) then
-               phi0=twopi
-            endif
-         elseif(phi0.ge.twopi-small) then
-            if(bxi(1,3).eq.0.d0) then
-               phi0=0.d0
-            endif
-         endif
-         if((r0>bxi(2,1)*oneplust).or.                 &
-              (r0<bxi(1,1)*oneminust).or.              &
-              (theta0>bxi(2,2)+tol).or.              &
-              (theta0<bxi(1,2)-tol).or.              &
-              (phi0>bxi(2,3)+tol).or.                &
-              (phi0<bxi(1,3)-tol)) then
-            write(stdo,*) 'ERROR: Photon outside of NEXT cell'
-            write(stdo,*) ray_cart_x,ray_cart_y,ray_cart_z
-            write(stdo,*) ray_cart_dirx,ray_cart_diry,ray_cart_dirz,  &
-                 sqrt(ray_cart_dirx**2+ray_cart_diry**2+ray_cart_dirz**2)
-            write(stdo,*) r0,theta0,phi0
-            if(amr_tree_present) write(stdo,*) associated(amrray_nextcell),amrray_nextcell%id,crossequator
-            write(stdo,*) bxi
-            write(stdo,*) 'amrray_icross = ',amrray_icross,', cross_ds = ',cross_ds,', idir = ',idir
-            if(amr_tree_present) then
-               if(.not.associated(amrray_cell)) then 
-                  write(stdo,*) 'Started outside of cell'
+            if((r0>bxi(2,1)*oneplust).or.                 &
+                 (r0<bxi(1,1)*oneminust).or.              &
+                 (theta0>bxi(2,2)+tol).or.              &
+                 (theta0<bxi(1,2)-tol).or.              &
+                 (phi0>bxi(2,3)+tol).or.                &
+                 (phi0<bxi(1,3)-tol)) then
+               write(stdo,*) 'ERROR: Photon outside of NEXT cell'
+               write(stdo,*) ray_cart_x,ray_cart_y,ray_cart_z
+               write(stdo,*) ray_cart_dirx,ray_cart_diry,ray_cart_dirz,  &
+                    sqrt(ray_cart_dirx**2+ray_cart_diry**2+ray_cart_dirz**2)
+               write(stdo,*) r0,theta0,phi0
+               if(amr_tree_present) write(stdo,*) associated(amrray_nextcell),amrray_nextcell%id,crossequator
+               write(stdo,*) bxi
+               write(stdo,*) 'amrray_icross = ',amrray_icross,', cross_ds = ',cross_ds,', idir = ',idir
+               if(amr_tree_present) then
+                  if(.not.associated(amrray_cell)) then 
+                     write(stdo,*) 'Started outside of cell'
+                  else
+                     write(stdo,*) 'Started inside of cell'
+                     write(stdo,*) axi
+                  endif
                else
-                  write(stdo,*) 'Started inside of cell'
-                  write(stdo,*) axi
+                  if(amrray_ix_curr.le.0) then 
+                     write(stdo,*) 'Started outside of cell'
+                  else
+                     write(stdo,*) 'Started inside of cell'
+                     write(stdo,*) axi
+                  endif
                endif
-            else
-               if(amrray_ix_curr.le.0) then 
-                  write(stdo,*) 'Started outside of cell'
+               write(stdo,*) 'sin2 cos2 = ',st2,ct2
+               if(amr_tree_present) then
+                  st2   = amrray_finegrid_sintsq1(amrray_cell%ixyzf(2),amrray_cell%level)
+                  ct2   = amrray_finegrid_costsq1(amrray_cell%ixyzf(2),amrray_cell%level)
                else
-                  write(stdo,*) 'Started inside of cell'
-                  write(stdo,*) axi
+                  st2   = amrray_finegrid_sintsq1(amrray_iy_curr,0)
+                  ct2   = amrray_finegrid_costsq1(amrray_iy_curr,0)
                endif
+               pa    = ct2*(ray_cart_dirx**2+ray_cart_diry**2)-st2*ray_cart_dirz**2
+               pb    = 2.d0*ct2*(ray_cart_dirx*ray_cart_x + ray_cart_diry*ray_cart_y) - &
+                    2.d0*st2*ray_cart_dirz*ray_cart_z
+               pc    = ct2*(ray_cart_x**2+ray_cart_y**2)-st2*ray_cart_z**2
+               write(stdo,*) pa,pb/r0,pc/r0**2
+               write(stdo,*) 4*pa*pc/pb**2
+               ierror = 2
+               !stop 1132
             endif
-            write(stdo,*) 'sin2 cos2 = ',st2,ct2
-            if(amr_tree_present) then
-               st2   = amrray_finegrid_sintsq1(amrray_cell%ixyzf(2),amrray_cell%level)
-               ct2   = amrray_finegrid_costsq1(amrray_cell%ixyzf(2),amrray_cell%level)
-            else
-               st2   = amrray_finegrid_sintsq1(amrray_iy_curr,0)
-               ct2   = amrray_finegrid_costsq1(amrray_iy_curr,0)
-            endif
-            pa    = ct2*(ray_cart_dirx**2+ray_cart_diry**2)-st2*ray_cart_dirz**2
-            pb    = 2.d0*ct2*(ray_cart_dirx*ray_cart_x + ray_cart_diry*ray_cart_y) - &
-                 2.d0*st2*ray_cart_dirz*ray_cart_z
-            pc    = ct2*(ray_cart_x**2+ray_cart_y**2)-st2*ray_cart_z**2
-            write(stdo,*) pa,pb/r0,pc/r0**2
-            write(stdo,*) 4*pa*pc/pb**2
-            ierror = 2
-            !stop 1132
          endif
       endif
    endif
@@ -5997,6 +6043,13 @@ if(allocated(amrray_finegrid_sinp1)) deallocate(amrray_finegrid_sinp1)
 if(allocated(amrray_finegrid_sinp2)) deallocate(amrray_finegrid_sinp2)
 if(allocated(amrray_finegrid_cosp1)) deallocate(amrray_finegrid_cosp1)
 if(allocated(amrray_finegrid_cosp2)) deallocate(amrray_finegrid_cosp2)
+if(allocated(amrray_finegrid_cost_lo)) deallocate(amrray_finegrid_cost_lo)
+if(allocated(amrray_finegrid_cost_hi)) deallocate(amrray_finegrid_cost_hi)
+if(allocated(amrray_finegrid_sinp1_lo)) deallocate(amrray_finegrid_sinp1_lo)
+if(allocated(amrray_finegrid_cosp1_lo)) deallocate(amrray_finegrid_cosp1_lo)
+if(allocated(amrray_finegrid_sinp2_hi)) deallocate(amrray_finegrid_sinp2_hi)
+if(allocated(amrray_finegrid_cosp2_hi)) deallocate(amrray_finegrid_cosp2_hi)
+if(allocated(amrray_finegrid_phi_fast)) deallocate(amrray_finegrid_phi_fast)
 if(allocated(amrray_spheres_r)) deallocate(amrray_spheres_r)
 if(allocated(amrray_spheres_pos)) deallocate(amrray_spheres_pos)
 if(allocated(amrray_spheres_outsidegrid)) deallocate(amrray_spheres_outsidegrid)
@@ -6259,6 +6312,70 @@ enddo
 !
 end subroutine amrray_rect_pixmap_startpos_method1
 
+
+!--------------------------------------------------------------------------
+!      CONVERT CARTESIAN COORDINATES TO SPHERICAL (r, theta, phi)
+!--------------------------------------------------------------------------
+subroutine amrray_cart_to_rtp(x,y,z,r2,r,theta,phi)
+implicit none
+doubleprecision, intent(in)  :: x,y,z,r2
+doubleprecision, intent(out) :: r,theta,phi
+r     = sqrt(r2)
+theta = acos(z/(r+1d-199))
+if(x.eq.0.d0) then
+   if(y.ge.0.d0) then
+      phi = pihalf
+   else
+      phi = 3.d0*pihalf
+   endif
+else
+   phi = atan(y/x)
+   if(x.gt.0.d0) then
+      if(y.lt.0.d0) then
+         phi = phi + twopi
+      endif
+   else
+      phi = phi + pi
+   endif
+endif
+if((phi.lt.0.d0).or.(phi.gt.twopi)) stop 1309
+end subroutine amrray_cart_to_rtp
+
+
+!--------------------------------------------------------------------------
+!     FAST CARTESIAN SELF-CHECK FOR SPHERICAL CELLS (NO SQRT/ACOS/ATAN)
+!--------------------------------------------------------------------------
+logical function amrray_in_spher_cell_fast(x,y,z,r2,r1,r2_hi,iy,iz,ilevel)
+implicit none
+doubleprecision, intent(in) :: x,y,z,r2,r1,r2_hi
+integer, intent(in) :: iy,iz,ilevel
+doubleprecision :: c_lo,c_hi,rlo_lim,rhi_lim,z2
+amrray_in_spher_cell_fast = .false.
+rlo_lim = r1 * oneminust
+rhi_lim = r2_hi * oneplust
+if((r2.lt.rlo_lim*rlo_lim).or.(r2.gt.rhi_lim*rhi_lim)) return
+if(amr_ydim.ne.0) then
+   c_lo = amrray_finegrid_cost_lo(iy,ilevel)
+   c_hi = amrray_finegrid_cost_hi(iy,ilevel)
+   z2 = z * z
+   if(c_lo.le.0.d0) then
+      if((z.lt.0.d0).and.(z2.gt.c_lo*c_lo*r2)) return
+   else
+      if((z.le.0.d0).or.(z2.lt.c_lo*c_lo*r2)) return
+   endif
+   if(c_hi.ge.0.d0) then
+      if((z.gt.0.d0).and.(z2.gt.c_hi*c_hi*r2)) return
+   else
+      if((z.ge.0.d0).or.(z2.lt.c_hi*c_hi*r2)) return
+   endif
+endif
+if(amr_zdim.ne.0) then
+   if(.not.amrray_finegrid_phi_fast(iz,ilevel)) return
+   if((y*amrray_finegrid_cosp1_lo(iz,ilevel) - x*amrray_finegrid_sinp1_lo(iz,ilevel)).lt.0.d0) return
+   if((x*amrray_finegrid_sinp2_hi(iz,ilevel) - y*amrray_finegrid_cosp2_hi(iz,ilevel)).lt.0.d0) return
+endif
+amrray_in_spher_cell_fast = .true.
+end function amrray_in_spher_cell_fast
 
 
 end module amrray_module
