@@ -1093,7 +1093,8 @@ end subroutine polarization_total_scattering_opacity
 !                       volume and multiplied by ds (path length). 
 !------------------------------------------------------------------------
 subroutine polarization_randomorient_scatsource(phot,nobs,sobs,nmu,mui, &
-                                   Z11,Z12,Z22,Z33,Z34,Z44,src)
+                                   Z11,Z12,Z22,Z33,Z34,Z44,src,         &
+                                   jlo_hint,skip_checks)
   implicit none
   type(photon) :: phot
   integer :: nmu
@@ -1103,46 +1104,50 @@ subroutine polarization_randomorient_scatsource(phot,nobs,sobs,nmu,mui, &
   double precision :: mui(1:nmu)
   double precision :: Z11(1:nmu),Z12(1:nmu),Z22(1:nmu)
   double precision :: Z33(1:nmu),Z34(1:nmu),Z44(1:nmu)
+  integer, intent(inout), optional :: jlo_hint
+  logical, intent(in), optional :: skip_checks
   double precision :: sscat(1:3),slen,cosa,sina,cos2a,sin2a
   double precision :: zz11,zz12,zz22,zz33,zz34,zz44
   double precision :: eps,eps1,E,Q,U,V,sq,su,mu,inp,dummy
   integer :: jlo
-  logical :: pol
+  logical :: pol,do_checks
   !
-  !##########################################################################
-  ! Check the self-consistency of the s and n vectors
-  ! (this can be removed for speed, once the code is validated)
-  dummy = phot%n(1)**2+phot%n(2)**2+phot%n(3)**2
-  if(abs(dummy-1.d0).gt.1d-10) then
-     write(stdo,*) 'ERROR in polarization module: n-vector not unit vector'
-     stop 41
+  do_checks = .true.
+  if(present(skip_checks)) do_checks = .not.skip_checks
+  !
+  if(do_checks) then
+     ! Check the self-consistency of the s and n vectors
+     dummy = phot%n(1)**2+phot%n(2)**2+phot%n(3)**2
+     if(abs(dummy-1.d0).gt.1d-10) then
+        write(stdo,*) 'ERROR in polarization module: n-vector not unit vector'
+        stop 41
+     endif
+     dummy = phot%s(1)**2+phot%s(2)**2+phot%s(3)**2
+     if(abs(dummy-1.d0).gt.1d-10) then
+        write(stdo,*) 'ERROR in polarization module: s-vector not unit vector'
+        stop 42
+     endif
+     dummy = phot%n(1)*phot%s(1)+phot%n(2)*phot%s(2)+phot%n(3)*phot%s(3)
+     if(abs(dummy).gt.1d-10) then
+        write(stdo,*) 'ERROR in polarization module: s-vector not perpendicular to n-vector'
+        stop 43
+     endif
+     dummy = nobs(1)**2+nobs(2)**2+nobs(3)**2
+     if(abs(dummy-1.d0).gt.1d-10) then
+        write(stdo,*) 'ERROR in polarization module: nobs-vector not unit vector'
+        stop 51
+     endif
+     dummy = sobs(1)**2+sobs(2)**2+sobs(3)**2
+     if(abs(dummy-1.d0).gt.1d-10) then
+        write(stdo,*) 'ERROR in polarization module: sobs-vector not unit vector'
+        stop 52
+     endif
+     dummy = nobs(1)*sobs(1)+nobs(2)*sobs(2)+nobs(3)*sobs(3)
+     if(abs(dummy).gt.1d-10) then
+        write(stdo,*) 'ERROR in polarization module: sobs-vector not perpendicular to nobs-vector'
+        stop 53
+     endif
   endif
-  dummy = phot%s(1)**2+phot%s(2)**2+phot%s(3)**2
-  if(abs(dummy-1.d0).gt.1d-10) then
-     write(stdo,*) 'ERROR in polarization module: s-vector not unit vector'
-     stop 42
-  endif
-  dummy = phot%n(1)*phot%s(1)+phot%n(2)*phot%s(2)+phot%n(3)*phot%s(3)
-  if(abs(dummy).gt.1d-10) then
-     write(stdo,*) 'ERROR in polarization module: s-vector not perpendicular to n-vector'
-     stop 43
-  endif
-  dummy = nobs(1)**2+nobs(2)**2+nobs(3)**2
-  if(abs(dummy-1.d0).gt.1d-10) then
-     write(stdo,*) 'ERROR in polarization module: nobs-vector not unit vector'
-     stop 51
-  endif
-  dummy = sobs(1)**2+sobs(2)**2+sobs(3)**2
-  if(abs(dummy-1.d0).gt.1d-10) then
-     write(stdo,*) 'ERROR in polarization module: sobs-vector not unit vector'
-     stop 52
-  endif
-  dummy = nobs(1)*sobs(1)+nobs(2)*sobs(2)+nobs(3)*sobs(3)
-  if(abs(dummy).gt.1d-10) then
-     write(stdo,*) 'ERROR in polarization module: sobs-vector not perpendicular to nobs-vector'
-     stop 53
-  endif
-  !##########################################################################
   !
   ! Determine if input photon is polarized
   !
@@ -1154,15 +1159,6 @@ subroutine polarization_randomorient_scatsource(phot,nobs,sobs,nmu,mui, &
   !
   ! Determine scattering plane
   !
-  ! Make the cross product between photon propagation vector and the
-  ! direction vector toward the observer.  The sign convention is such that
-  ! the scattering will be toward positive x' in the (x',y')-plane, when the
-  ! photon moves toward the observer. Example: For an observer at
-  ! z=+infinity, i.e. nobs=(0,0,1), a photon coming (as seen by the
-  ! observer) from the right and scattering into the line-of-sight, the
-  ! photon propagation would be e.g. phot%n=(-1,0,0), the S-vector will be
-  ! sscat=(0,1,0). Indeed, the photon will then scatter toward positive x'.
-  !
   sscat(1) = phot%n(2) * nobs(3) - phot%n(3) * nobs(2)
   sscat(2) = phot%n(3) * nobs(1) - phot%n(1) * nobs(3)
   sscat(3) = phot%n(1) * nobs(2) - phot%n(2) * nobs(1)
@@ -1171,32 +1167,22 @@ subroutine polarization_randomorient_scatsource(phot,nobs,sobs,nmu,mui, &
   !
   slen    = sscat(1)**2 + sscat(2)**2 + sscat(3)**2
   if(slen.lt.1.d-14) then
-     !
-     ! If the length of the cross product is so small, then
-     ! evidently the n and nobs are virtually parallel to
-     ! each other. We can then choose an arbitrary S vector
-     ! as long as it is perpendicular to n.
-     !
      call polarization_make_s_vector(phot%n,sscat)
   else
-     !
-     ! Normalize to unit
-     !
-     slen     = sqrt(slen)
-     sscat(1) = sscat(1) / slen
-     sscat(2) = sscat(2) / slen
-     sscat(3) = sscat(3) / slen
+     slen     = 1.d0 / sqrt(slen)
+     sscat(1) = sscat(1) * slen
+     sscat(2) = sscat(2) * slen
+     sscat(3) = sscat(3) * slen
   endif
   !
-  !#####################################################################
-  ! The following is only for self-consistency check; can be removed later
-  inp     = sscat(1)*phot%n(1) + sscat(2)*phot%n(2) + sscat(3)*phot%n(3) 
-  if(abs(inp).gt.1d-6) then
-     write(stdo,*) 'ERROR in polarization module: Something went wrong with sscat in '
-     write(stdo,*) '      polarization_scatsource().'
-     stop
+  if(do_checks) then
+     inp     = sscat(1)*phot%n(1) + sscat(2)*phot%n(2) + sscat(3)*phot%n(3)
+     if(abs(inp).gt.1d-6) then
+        write(stdo,*) 'ERROR in polarization module: Something went wrong with sscat in '
+        write(stdo,*) '      polarization_scatsource().'
+        stop
+     endif
   endif
-  !#####################################################################
   !
   ! If input photon is polarized then we must rotate the Stokes
   ! vector to a new basis such that the x'-direction is in the
@@ -1204,53 +1190,36 @@ subroutine polarization_randomorient_scatsource(phot,nobs,sobs,nmu,mui, &
   ! S-vector that determines the scattering plane (=sscat).
   !
   if(pol) then
-     !
-     ! Determine the cos(ang) between this sscat and the S-vector 
-     ! of the photon
-     !
-     cosa = sscat(1)*phot%s(1) + sscat(2)*phot%s(2) + sscat(3)*phot%s(3) 
-     !
-     ! Now the cross- and inner product formula for finding sin(a). The sign
-     ! convention is such that if the scattering-plane S-vector is
-     ! counter-clockwise from the photon's own S-vector when the photon
-     ! propagation direction is pointing toward the observer, then the angle
-     ! is positive.
-     !
+     cosa = sscat(1)*phot%s(1) + sscat(2)*phot%s(2) + sscat(3)*phot%s(3)
      sina = ( phot%s(2)*sscat(3) - phot%s(3)*sscat(2) ) * phot%n(1) + &
             ( phot%s(3)*sscat(1) - phot%s(1)*sscat(3) ) * phot%n(2) + &
             ( phot%s(1)*sscat(2) - phot%s(2)*sscat(1) ) * phot%n(3)
-     !
-     ! Since we need cos(2*ang) and sin(2*ang) for the rotation of the
-     ! Stokes vector, we compute them here.
-     !
      cos2a = cosa**2 - sina**2
      sin2a = 2d0*sina*cosa
-     !
-     ! Now rotate the Stokes vector of the photon to the new S-vector
-     !
      E =  phot%E
      Q =  phot%Q*cos2a + phot%U*sin2a
      U = -phot%Q*sin2a + phot%U*cos2a
      V =  phot%V
-     !
   else
-     !
-     ! Unpolarized, so just copy
-     !
      E =  phot%E
      Q =  phot%Q
      U =  phot%U
      V =  phot%V
-     !
   endif
   !
   ! Find the scattering angle mu = cos(theta)
   !
-  mu = phot%n(1)*nobs(1) + phot%n(2)*nobs(2) + phot%n(3)*nobs(3) 
+  mu = phot%n(1)*nobs(1) + phot%n(2)*nobs(2) + phot%n(3)*nobs(3)
   !
-  ! Find this in the mui table
+  ! Find this in the mui table (always initialize jlo or reuse caller hint)
   !
+  if(present(jlo_hint)) then
+     jlo = jlo_hint
+  else
+     jlo = 0
+  endif
   call hunt(mui,nmu,mu,jlo)
+  if(present(jlo_hint)) jlo_hint = jlo
   eps  = (mu-mui(jlo))/(mui(jlo+1)-mui(jlo))
   eps1 = 1.d0-eps
   if((eps.lt.0.d0).or.(eps.gt.1.d0)) stop 445
@@ -1258,87 +1227,145 @@ subroutine polarization_randomorient_scatsource(phot,nobs,sobs,nmu,mui, &
   ! Check whether the input photon is polarized
   !
   if(pol) then
-     !
-     ! Yes, input photon is polarized. Do the full thing.
-     !
-     ! Find the scattering Mueller matrix elements
-     !
      zz11 = eps1*Z11(jlo) + eps*Z11(jlo+1)
      zz12 = eps1*Z12(jlo) + eps*Z12(jlo+1)
      zz22 = eps1*Z22(jlo) + eps*Z22(jlo+1)
      zz33 = eps1*Z33(jlo) + eps*Z33(jlo+1)
      zz34 = eps1*Z34(jlo) + eps*Z34(jlo+1)
      zz44 = eps1*Z44(jlo) + eps*Z44(jlo+1)
-     !
-     ! Then multiply with Stokes vector
-     !
      src(1) =  zz11 * E + zz12 * Q
      src(2) =  zz12 * E + zz22 * Q
      src(3) =  zz33 * U + zz34 * V
      src(4) = -zz34 * U + zz44 * V
   else
-     !
-     ! Input photon is non-polarized, so we can do things
-     ! with less effort
-     !
-     ! Find the scattering Mueller matrix elements
-     !
      zz11 = eps1*Z11(jlo) + eps*Z11(jlo+1)
      zz12 = eps1*Z12(jlo) + eps*Z12(jlo+1)
-     !
-     ! Then multiply with Stokes vector
-     !
      src(1) = zz11 * E
      src(2) = zz12 * E
      src(3) = 0.d0
      src(4) = 0.d0
-     !
   endif
   !
-  ! Finally we must rotate the Stokes source vector to the S-vector given by
-  ! the observer.
+  ! Finally rotate the Stokes source vector to the observer S-vector
   !
-  ! Determine the cos(ang) between S-vector of the photon and the S-vector
-  ! given by the observer.
-  !
-  cosa = sscat(1)*sobs(1) + sscat(2)*sobs(2) + sscat(3)*sobs(3) 
-  !
-  ! Now the cross- and inner product formula for sin(a). The sign convention
-  ! is such that if the observer-given S-vector is counter-clockwise from
-  ! the scattering-plane S-vector, as seen from the observer's perspective,
-  ! then the angle is positive.
-  !
+  cosa = sscat(1)*sobs(1) + sscat(2)*sobs(2) + sscat(3)*sobs(3)
   sina = ( sscat(2)*sobs(3) - sscat(3)*sobs(2) ) * nobs(1) + &
          ( sscat(3)*sobs(1) - sscat(1)*sobs(3) ) * nobs(2) + &
          ( sscat(1)*sobs(2) - sscat(2)*sobs(1) ) * nobs(3)
-  !
-  ! Since we need cos(2*ang) and sin(2*ang) for the rotation of the
-  ! Stokes vector, we compute them here.
-  !
   cos2a  = cosa**2 - sina**2
   sin2a  = 2d0*sina*cosa
-  !
-  ! Now rotate the Stokes vector of the photon to the new S-vector
-  !
   sq     = src(2)
   su     = src(3)
   src(2) =  sq*cos2a + su*sin2a
   src(3) = -sq*sin2a + su*cos2a
   !
-  ! Done... 
-  ! 
-  ! NOTE: This src(1...4) vector still has to be multiplied by the length of
-  ! the photon path element and the dust density to get the actual source
-  ! term. You can check whether this normalization is correct, because the
-  ! first component (src(1)) should then give precisely the same as normal,
-  ! for the case when you do not take account of polarization. The scattering
-  ! matrix is the angular differential cross section instead of the full
-  ! cross-section; therefore we do not need to divide by 4*pi anymore 
-  ! (in the "normal" scattering in the monte carlo module we still divided
-  ! by 4*pi because we used the kappa_scat, which is 4*pi times larger
-  ! than our differential cross section here).
-  !
 end subroutine polarization_randomorient_scatsource
+
+
+!------------------------------------------------------------------------
+!   MULTI-SPECIES POLARIZED SCATTERING SOURCE (SHARES GEOMETRY & HUNT)
+!
+! Computes sum_{ispec=1..nspec} weights(ispec) * Z_ispec(mu) * S_phot
+! rotated into observer basis (nobs, sobs). Exact algebraic equivalent of
+! summing polarization_randomorient_scatsource over species while sharing
+! the scattering plane, angle lookup (with optional jlo_hint), and
+! incoming/outgoing Stokes rotations across all dust species.
+!------------------------------------------------------------------------
+subroutine polarization_randomorient_scatsource_multi(phot,nobs,sobs,nmu,mui, &
+                nfreq,rinu,nspec,weights,zmat,src,jlo_hint)
+  implicit none
+  type(photon), intent(in) :: phot
+  integer, intent(in) :: nmu,nfreq,rinu,nspec
+  double precision, intent(in) :: nobs(1:3),sobs(1:3),mui(1:nmu),weights(1:nspec)
+  double precision, intent(in) :: zmat(1:nmu,1:nfreq,1:6,1:nspec)
+  double precision, intent(out) :: src(1:4)
+  integer, intent(inout) :: jlo_hint
+  double precision :: sscat(1:3),slen,cosa,sina,cos2a,sin2a
+  double precision :: zz11,zz12,zz22,zz33,zz34,zz44
+  double precision :: eps,eps1,E,Q,U,V,sq,su,mu,w
+  integer :: jlo,ispec
+  logical :: pol
+  !
+  pol = (phot%Q.ne.0.d0).or.(phot%U.ne.0.d0).or.(phot%V.ne.0.d0)
+  !
+  sscat(1) = phot%n(2) * nobs(3) - phot%n(3) * nobs(2)
+  sscat(2) = phot%n(3) * nobs(1) - phot%n(1) * nobs(3)
+  sscat(3) = phot%n(1) * nobs(2) - phot%n(2) * nobs(1)
+  slen     = sscat(1)**2 + sscat(2)**2 + sscat(3)**2
+  if(slen.lt.1.d-14) then
+     call polarization_make_s_vector(phot%n,sscat)
+  else
+     slen     = 1.d0 / sqrt(slen)
+     sscat(1) = sscat(1) * slen
+     sscat(2) = sscat(2) * slen
+     sscat(3) = sscat(3) * slen
+  endif
+  !
+  if(pol) then
+     cosa  = sscat(1)*phot%s(1) + sscat(2)*phot%s(2) + sscat(3)*phot%s(3)
+     sina  = ( phot%s(2)*sscat(3) - phot%s(3)*sscat(2) ) * phot%n(1) + &
+             ( phot%s(3)*sscat(1) - phot%s(1)*sscat(3) ) * phot%n(2) + &
+             ( phot%s(1)*sscat(2) - phot%s(2)*sscat(1) ) * phot%n(3)
+     cos2a = cosa**2 - sina**2
+     sin2a = 2.d0*sina*cosa
+     E =  phot%E
+     Q =  phot%Q*cos2a + phot%U*sin2a
+     U = -phot%Q*sin2a + phot%U*cos2a
+     V =  phot%V
+  else
+     E = phot%E
+     Q = 0.d0
+     U = 0.d0
+     V = 0.d0
+  endif
+  !
+  mu  = phot%n(1)*nobs(1) + phot%n(2)*nobs(2) + phot%n(3)*nobs(3)
+  jlo = jlo_hint
+  call hunt(mui,nmu,mu,jlo)
+  jlo_hint = jlo
+  eps  = (mu-mui(jlo))/(mui(jlo+1)-mui(jlo))
+  eps1 = 1.d0-eps
+  if((eps.lt.0.d0).or.(eps.gt.1.d0)) stop 445
+  !
+  zz11 = 0.d0; zz12 = 0.d0
+  if(pol) then
+     zz22 = 0.d0; zz33 = 0.d0; zz34 = 0.d0; zz44 = 0.d0
+     do ispec=1,nspec
+        w    = weights(ispec)
+        zz11 = zz11 + w * (eps1*zmat(jlo,rinu,1,ispec) + eps*zmat(jlo+1,rinu,1,ispec))
+        zz12 = zz12 + w * (eps1*zmat(jlo,rinu,2,ispec) + eps*zmat(jlo+1,rinu,2,ispec))
+        zz22 = zz22 + w * (eps1*zmat(jlo,rinu,3,ispec) + eps*zmat(jlo+1,rinu,3,ispec))
+        zz33 = zz33 + w * (eps1*zmat(jlo,rinu,4,ispec) + eps*zmat(jlo+1,rinu,4,ispec))
+        zz34 = zz34 + w * (eps1*zmat(jlo,rinu,5,ispec) + eps*zmat(jlo+1,rinu,5,ispec))
+        zz44 = zz44 + w * (eps1*zmat(jlo,rinu,6,ispec) + eps*zmat(jlo+1,rinu,6,ispec))
+     enddo
+     src(1) =  zz11 * E + zz12 * Q
+     src(2) =  zz12 * E + zz22 * Q
+     src(3) =  zz33 * U + zz34 * V
+     src(4) = -zz34 * U + zz44 * V
+  else
+     do ispec=1,nspec
+        w    = weights(ispec)
+        zz11 = zz11 + w * (eps1*zmat(jlo,rinu,1,ispec) + eps*zmat(jlo+1,rinu,1,ispec))
+        zz12 = zz12 + w * (eps1*zmat(jlo,rinu,2,ispec) + eps*zmat(jlo+1,rinu,2,ispec))
+     enddo
+     src(1) = zz11 * E
+     src(2) = zz12 * E
+     src(3) = 0.d0
+     src(4) = 0.d0
+  endif
+  !
+  cosa  = sscat(1)*sobs(1) + sscat(2)*sobs(2) + sscat(3)*sobs(3)
+  sina  = ( sscat(2)*sobs(3) - sscat(3)*sobs(2) ) * nobs(1) + &
+          ( sscat(3)*sobs(1) - sscat(1)*sobs(3) ) * nobs(2) + &
+          ( sscat(1)*sobs(2) - sscat(2)*sobs(1) ) * nobs(3)
+  cos2a = cosa**2 - sina**2
+  sin2a = 2.d0*sina*cosa
+  sq     = src(2)
+  su     = src(3)
+  src(2) =  sq*cos2a + su*sin2a
+  src(3) = -sq*sin2a + su*cos2a
+end subroutine polarization_randomorient_scatsource_multi
 
 
 !-----------------------------------------------------------------------

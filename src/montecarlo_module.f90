@@ -59,7 +59,7 @@ logical :: mc_openmp_warning_shown = .false.
 ! (Must ensure huge range here)
 !
 integer(kind=8) :: ieventcounttot
-double precision :: mc_visitcell,mc_revisitcell,mc_revisitcell_max
+double precision :: mc_visitcell=0.d0,mc_revisitcell=0.d0,mc_revisitcell_max=0.d0
 !
 ! Counter for photon-out-of-cell errors
 !
@@ -115,6 +115,7 @@ double precision,allocatable :: mc_cumulener(:,:),mc_cumulener_bk(:,:)
 ! The opacities used for this MC module
 !
 double precision,allocatable :: kappa_a(:,:),kappa_s(:,:),kappa_g(:,:)
+double precision,allocatable :: mc_kappa_a_t(:,:),mc_kappa_s_t(:,:)
 double precision,allocatable :: alpha_a(:),alpha_s(:),alphacum(:)
 double precision :: alpha_a_tot,alpha_s_tot
 double precision,allocatable :: zmatrix(:,:,:,:),zcumul(:,:,:,:)
@@ -263,10 +264,25 @@ integer :: selectscat_iscat_last  = 1000000000
 !----TO-ADD----
 !
 ! OpenMP Parallellization:
-! Global flag for each cell which denotes if the cell is reserved for one thread and 
-! therefore blocked for all other ones
+! Cache-line-padded striped locks (eliminates false sharing and huge O(nrcells) lock array)
+! and L2-resident per-thread write-back energy cache for multi-species mctherm.
 !
-!$ integer(kind=OMP_LOCK_KIND),allocatable::lock(:)
+integer, parameter :: mc_nlocks = 65536
+!$ type :: mc_padded_lock
+!$    integer(kind=OMP_LOCK_KIND) :: lck
+!$    integer(kind=8) :: pad(15)
+!$ end type mc_padded_lock
+!$ type(mc_padded_lock), allocatable :: cell_locks(:)
+type :: bw_thr_cache_t
+   integer, allocatable :: cell(:)
+   double precision, allocatable :: ener(:,:)
+   integer(kind=8) :: pad(12)
+end type bw_thr_cache_t
+type(bw_thr_cache_t), allocatable :: bw_caches(:)
+logical :: use_bw_cache = .false.
+integer :: bw_cache_size = 0
+integer(kind=8) :: bw_cache_mask = 0_8
+integer :: mc_nthreads = 1
 !
 ! OpenMP Parallellization:
 ! id gives identity number of the thread
@@ -569,12 +585,12 @@ subroutine montecarlo_init(params,ierr,mcaction,resetseed)
      endif
      dusttemp(:,:) = 0.d0
      !
-     ! OpenMP Parallellization: Allocate the lock array
+     ! OpenMP Parallellization: Allocate the cache-line-padded striped lock table
      !
-     !$ if(allocated(lock)) deallocate(lock)
-     !$ allocate(lock(1:nrcells),STAT=ierr)
+     !$ if(allocated(cell_locks)) deallocate(cell_locks)
+     !$ allocate(cell_locks(1:mc_nlocks),STAT=ierr)
      !$ if(ierr.ne.0) then
-     !$    write(stdo,*) 'ERROR in Montecarlo Module: Could not allocate lock array.'
+     !$    write(stdo,*) 'ERROR in Montecarlo Module: Could not allocate cell_locks array.'
      !$    stop
      !$ endif
      !
@@ -742,7 +758,7 @@ subroutine montecarlo_init(params,ierr,mcaction,resetseed)
            write(stdo,*) 'ERROR: mcscat_nrdirs.le.0 while initiating MC scat...'
            stop
         endif
-        allocate(mcscat_scatsrc_iquv(1:mc_nrfreq,1:nrcellsmax,1:4,1:mcscat_nrdirs),STAT=ierr)
+        allocate(mcscat_scatsrc_iquv(1:4,1:mcscat_nrdirs,1:mc_nrfreq,1:nrcellsmax),STAT=ierr)
         if(ierr.ne.0) then
            write(stdo,*) 'ERROR in Montecarlo Module: Could not allocate mcscat_scatsrc_iquv()'
            write(stdo,*) '      As this can be a huge array, perhaps you have memory limitations?'
@@ -752,6 +768,13 @@ subroutine montecarlo_init(params,ierr,mcaction,resetseed)
         else
            mcscat_scatsrc_iquv(:,:,:,:) = 0.d0
         endif
+        !$ if(.not.allocated(cell_locks)) then
+        !$    allocate(cell_locks(1:mc_nlocks),STAT=ierr)
+        !$    if(ierr.ne.0) then
+        !$       write(stdo,*) 'ERROR in Montecarlo Module: Could not allocate cell_locks array.'
+        !$       stop
+        !$    endif
+        !$ endif
      else
         allocate(mcscat_meanint(1:mc_nrfreq,1:nrcellsmax),STAT=ierr)
         if(ierr.ne.0) then
@@ -1043,6 +1066,27 @@ subroutine montecarlo_init(params,ierr,mcaction,resetseed)
      enddo
   endif
   !
+  ! Build species-fastest transposed opacity tables for unit-stride SIMD loops
+  !
+  if(allocated(mc_kappa_a_t)) deallocate(mc_kappa_a_t)
+  if(allocated(mc_kappa_s_t)) deallocate(mc_kappa_s_t)
+  allocate(mc_kappa_a_t(1:dust_nr_species,1:mc_nrfreq),STAT=ierr)
+  if(ierr.ne.0) then
+     write(stdo,*) 'ERROR in Montecarlo Module: Could not allocate mc_kappa_a_t()'
+     stop
+  endif
+  allocate(mc_kappa_s_t(1:dust_nr_species,1:mc_nrfreq),STAT=ierr)
+  if(ierr.ne.0) then
+     write(stdo,*) 'ERROR in Montecarlo Module: Could not allocate mc_kappa_s_t()'
+     stop
+  endif
+  do inu=1,mc_nrfreq
+     do ispec=1,dust_nr_species
+        mc_kappa_a_t(ispec,inu) = kappa_a(inu,ispec)
+        mc_kappa_s_t(ispec,inu) = kappa_s(inu,ispec)
+     enddo
+  enddo
+  !
   ! If we have the scattering matrix, then get the values
   !
   if(scattering_mode.ge.3) then
@@ -1193,6 +1237,8 @@ subroutine montecarlo_partial_cleanup()
   if(allocated(kappa_a)) deallocate(kappa_a)
   if(allocated(kappa_s)) deallocate(kappa_s)
   if(allocated(kappa_g)) deallocate(kappa_g)
+  if(allocated(mc_kappa_a_t)) deallocate(mc_kappa_a_t)
+  if(allocated(mc_kappa_s_t)) deallocate(mc_kappa_s_t)
   if(allocated(zmatrix)) deallocate(zmatrix)
   if(allocated(zcumul)) deallocate(zcumul)
   if(allocated(mcscat_scatsrc_iquv)) deallocate(mcscat_scatsrc_iquv)
@@ -1227,7 +1273,11 @@ subroutine montecarlo_partial_cleanup()
   if(allocated(mcscat_phasefunc)) deallocate(mcscat_phasefunc)
   !$OMP END PARALLEL
   !
-  !$ if(allocated(lock)) deallocate(lock)
+  !$ if(allocated(cell_locks)) deallocate(cell_locks)
+  if(allocated(bw_caches)) deallocate(bw_caches)
+  use_bw_cache = .false.
+  bw_cache_size = 0
+  bw_cache_mask = 0_8
   mrw_db_ntemp = 0
 !----TO-ADD----
 ! if(allocated(mc_scat_src_skip)) deallocate(mc_scat_src_skip)
@@ -2222,6 +2272,8 @@ subroutine do_monte_carlo_bjorkmanwood(params,ierror,resetseed)
   integer :: perc
   integer :: omp_chunk
   integer*8 :: local_cnt,report_batch,cnt_after,prev_step,curr_step,cnt_disp,ievent_phot
+  integer*8 :: bw_flush_batch,phot_since_flush
+  integer :: bw_target,tid_loc
   logical :: mc_emergency_break
   !$ integer :: i
   !$ conflict_counter = 0
@@ -2590,9 +2642,32 @@ subroutine do_monte_carlo_bjorkmanwood(params,ierror,resetseed)
    !
    !$ seconds = omp_get_wtime()
    !
-   !$ do i=1,size(lock)
-   !$    call omp_init_lock(lock(i))
-   !$ enddo
+   mc_nthreads = 1
+   !$ mc_nthreads = omp_get_max_threads()
+   if(mc_nthreads.gt.1) then
+      !$ do i=1,mc_nlocks
+      !$    call omp_init_lock(cell_locks(i)%lck)
+      !$ enddo
+   endif
+   !
+   ! Configure L2-resident per-thread write-back energy cache for multi-species OpenMP mctherm
+   !
+   use_bw_cache = .false.
+   bw_cache_size = 0
+   bw_cache_mask = 0_8
+   bw_flush_batch = 256_8
+   if((mc_nthreads.gt.1).and.(dust_nr_species.gt.1)) then
+      bw_target = 16384 / max(1, dust_nr_species)
+      bw_cache_size = 64
+      do while((bw_cache_size*2.le.1024).and.(bw_cache_size*2.le.bw_target))
+         bw_cache_size = bw_cache_size * 2
+      enddo
+      bw_cache_mask  = int(bw_cache_size - 1, kind=8)
+      bw_flush_batch = max(16_8, min(256_8, max(16_8, nphot / max(1_8, int(64*mc_nthreads, 8)))))
+      if(allocated(bw_caches)) deallocate(bw_caches)
+      allocate(bw_caches(0:mc_nthreads-1))
+      use_bw_cache   = .true.
+   endif
    !
    ! Note: Here the nr of threads was set in a previous version. 
    !       This is now done in the main.f90
@@ -2604,7 +2679,7 @@ subroutine do_monte_carlo_bjorkmanwood(params,ierror,resetseed)
    !
    !!$ Local variables from 'do_monte_carlo_bjorkmanwood'
    !
-   !$OMP PRIVATE(ierrpriv,ievent_phot,local_cnt,cnt_after,prev_step,curr_step,cnt_disp,frac,perc) &
+   !$OMP PRIVATE(ierrpriv,ievent_phot,local_cnt,cnt_after,prev_step,curr_step,cnt_disp,frac,perc,phot_since_flush,tid_loc) &
    !
    !!$ Global variables from other modules used in the subroutine 'do_monte_carlo_bjorkmanwood'
    !!$ or in other subroutine calls within the parallel section
@@ -2616,11 +2691,20 @@ subroutine do_monte_carlo_bjorkmanwood(params,ierror,resetseed)
    !$OMP REDUCTION(+:mc_integerspec,mc_visitcell,mc_revisitcell,ieventcounttot) &
    !$OMP REDUCTION(max:mc_revisitcell_max)
    !
-   !$ id=OMP_get_thread_num()
+   tid_loc = 0
+   !$ tid_loc = OMP_get_thread_num()
+   id = tid_loc
    !$ nthreads=OMP_get_num_threads()
   !$ CONTINUE
-   !$ iseed=-abs(iseed_start+id)
+   !$ iseed=-abs(iseed_start+tid_loc)
    local_cnt = 0_8
+   phot_since_flush = 0_8
+   if(use_bw_cache) then
+      allocate(bw_caches(tid_loc)%cell(1:bw_cache_size))
+      allocate(bw_caches(tid_loc)%ener(1:dust_nr_species,1:bw_cache_size))
+      bw_caches(tid_loc)%cell(:) = 0
+      bw_caches(tid_loc)%ener(:,:) = 0.d0
+   endif
    !$OMP DO SCHEDULE(dynamic,omp_chunk)
    !
    ! Launch all the photons
@@ -2670,6 +2754,13 @@ subroutine do_monte_carlo_bjorkmanwood(params,ierror,resetseed)
          !!$ Some critical sections are hidden within this subroutine call
          call walk_full_path_bjorkmanwood(params,ierrpriv,ievent_phot)
          ieventcounttot = ieventcounttot + ievent_phot
+         if(use_bw_cache) then
+            phot_since_flush = phot_since_flush + 1_8
+            if(phot_since_flush.ge.bw_flush_batch) then
+               call bw_cache_flush_all(tid_loc)
+               phot_since_flush = 0_8
+            endif
+         endif
          !       
          ! If ierrpriv.ne.0 then an error occurred. This is rare, so continue
          ! but increase the error counter.
@@ -2695,6 +2786,11 @@ subroutine do_monte_carlo_bjorkmanwood(params,ierror,resetseed)
       endif
    enddo
    !$OMP END DO
+   if(use_bw_cache) then
+      call bw_cache_flush_all(tid_loc)
+      deallocate(bw_caches(tid_loc)%cell)
+      deallocate(bw_caches(tid_loc)%ener)
+   endif
    if(local_cnt.gt.0_8) then
       !$OMP ATOMIC CAPTURE
       cnt = cnt + local_cnt
@@ -2719,9 +2815,13 @@ subroutine do_monte_carlo_bjorkmanwood(params,ierror,resetseed)
    !
    ! OpenMP Parallellization: destroy locks
    !
-   !$ do i=1,size(lock)
-   !$    call omp_destroy_lock(lock(i))  
-   !$ enddo
+   if(mc_nthreads.gt.1) then
+      !$ do i=1,mc_nlocks
+      !$    call omp_destroy_lock(cell_locks(i)%lck)
+      !$ enddo
+   endif
+   if(allocated(bw_caches)) deallocate(bw_caches)
+   use_bw_cache = .false.
    !
    ! OpenMP Parallellization: Diagnostic messages
    !
@@ -2765,6 +2865,7 @@ subroutine do_monte_carlo_bjorkmanwood(params,ierror,resetseed)
       !
       ! If temperatures are decoupled...
       !
+      !$OMP PARALLEL DO PRIVATE(icell,index,ispec,ener) SCHEDULE(static)
       do icell=1,nrcells
          index = cellindex(icell)
          do ispec=1,dust_nr_species
@@ -2777,10 +2878,12 @@ subroutine do_monte_carlo_bjorkmanwood(params,ierror,resetseed)
             endif
          enddo
       enddo
+      !$OMP END PARALLEL DO
    else
       !
       ! If temperatures are coupled...
       !
+      !$OMP PARALLEL DO PRIVATE(icell,index,ispec,entotal,tempav) SCHEDULE(static)
       do icell=1,nrcells
          index  = cellindex(icell)
          entotal = 0.d0
@@ -2793,6 +2896,7 @@ subroutine do_monte_carlo_bjorkmanwood(params,ierror,resetseed)
             dusttemp(ispec,index) = tempav
          enddo
       enddo
+      !$OMP END PARALLEL DO
    endif
    !
    ! Do a check
@@ -2866,9 +2970,12 @@ subroutine do_monte_carlo_scattering(params,ierror,resetseed,scatsrc,meanint)
   integer :: ispec,istar,icell,illum
   integer :: iseeddum,isd,itemplate,nsrc,nstarsrc
   integer :: perc
-  integer :: omp_chunk,nthreads_max,ithr
+  integer :: omp_chunk,nthreads_max,ithr,ilck
+  integer :: iblk,i0,i1,nb,jcell
+  integer, parameter :: red_blk = 4096
+  doubleprecision :: red_buf(red_blk)
   integer*8 :: local_cnt,report_batch,cnt_after,prev_step,curr_step,cnt_disp,ievent_phot
-  logical :: mc_emergency_break
+  logical :: mc_emergency_break,use_scatsrc_locks
   doubleprecision:: seconds
   integer :: ierr
   !$ conflict_counter = 0
@@ -3030,37 +3137,48 @@ subroutine do_monte_carlo_scattering(params,ierror,resetseed,scatsrc,meanint)
   !write(stdo,*) 'Starting scattering Monte Carlo simulation....'
   !call flush(stdo)
   !
-  ! Optionally allocate precomputed per-wavelength opacity sums for mcmono
+  ! Optionally allocate precomputed per-wavelength opacity sums for mcmono and
+  ! scattering modes that only need total (alpha_a, alpha_s) during cell stepping
   ! (saves streaming dustdens(1:dust_nr_species, ray_index) on every cell step).
   !
   use_precomp_alpha = .false.
-  if(compute_meanint) then
+  if(compute_meanint.or.(compute_scatsrc.and.((scattering_mode.eq.1).or.(scattering_mode.ge.4)))) then
      allocate(mcscat_alpha_as(1:2,1:nrcells),STAT=ierr)
      if(ierr.eq.0) then
         use_precomp_alpha = .true.
      endif
   endif
   !
-  ! Optionally allocate lock-free per-thread mean-intensity accumulation buffer
-  ! for OpenMP mcmono runs (max 16 GiB).
+  ! Track active OpenMP thread count and initialize striped locks for polarized
+  ! scattering source accumulation when running multi-threaded.
   !
   use_meanint_thr = .false.
   nthreads_meanint = 0
   nthreads_max = 1
   !$ nthreads_max = omp_get_max_threads()
+  mc_nthreads = nthreads_max
+  use_scatsrc_locks = .false.
+  if(compute_scatsrc.and.(mc_nthreads.gt.1).and.(scattering_mode.ge.4)) then
+     !$ do ilck=1,mc_nlocks
+     !$    call omp_init_lock(cell_locks(ilck)%lck)
+     !$ enddo
+     !$ use_scatsrc_locks = .true.
+  endif
   if(compute_meanint.and.(nthreads_max.gt.1)) then
      if(int(nthreads_max,8)*int(nrcells,8)*8_8 .le. 16_8*1024_8*1024_8*1024_8) then
         allocate(mcscat_meanint_thr(1:nrcells,0:nthreads_max-1),STAT=ierr)
         if(ierr.eq.0) then
            use_meanint_thr = .true.
            nthreads_meanint = nthreads_max
-           !$OMP PARALLEL DO PRIVATE(icell,ithr) SCHEDULE(static)
-           do icell=1,nrcells
-              do ithr=0,nthreads_meanint-1
+           !$OMP PARALLEL PRIVATE(ithr,icell)
+           ithr = 0
+           !$ ithr = omp_get_thread_num()
+           if(ithr.lt.nthreads_meanint) then
+              do icell=1,nrcells
                  mcscat_meanint_thr(icell,ithr) = 0.d0
               enddo
-           enddo
-           !$OMP END PARALLEL DO
+           endif
+           !$OMP END PARALLEL
         endif
      endif
   endif
@@ -3088,8 +3206,8 @@ subroutine do_monte_carlo_scattering(params,ierror,resetseed,scatsrc,meanint)
            aa_sum = 0.d0
            as_sum = 0.d0
            do ispec=1,dust_nr_species
-              aa_sum = aa_sum + (dustdens(ispec,icell) * kappa_a(inu,ispec) + 1d-99)
-              as_sum = as_sum + (dustdens(ispec,icell) * kappa_s(inu,ispec) + 1d-99)
+              aa_sum = aa_sum + (dustdens(ispec,icell) * mc_kappa_a_t(ispec,inu) + 1d-99)
+              as_sum = as_sum + (dustdens(ispec,icell) * mc_kappa_s_t(ispec,inu) + 1d-99)
            enddo
            mcscat_alpha_as(1,icell) = aa_sum
            mcscat_alpha_as(2,icell) = as_sum
@@ -3401,18 +3519,32 @@ subroutine do_monte_carlo_scattering(params,ierror,resetseed,scatsrc,meanint)
   endif
   !$OMP END PARALLEL
   if(use_meanint_thr) then
-     !$OMP PARALLEL DO PRIVATE(icell,ithr,dum,inv4piv) SCHEDULE(static)
-     do icell=1,nrcells
-        dum = 0.d0
+     !$OMP PARALLEL DO PRIVATE(iblk,i0,i1,nb,ithr,jcell,icell,inv4piv,red_buf) SCHEDULE(static)
+     do iblk=1,(nrcells+red_blk-1)/red_blk
+        i0 = (iblk - 1) * red_blk + 1
+        i1 = min(nrcells, i0 + red_blk - 1)
+        nb = i1 - i0 + 1
+        do jcell=1,nb
+           red_buf(jcell) = 0.d0
+        enddo
         do ithr=0,nthreads_meanint-1
-           dum = dum + mcscat_meanint_thr(icell,ithr)
-           mcscat_meanint_thr(icell,ithr) = 0.d0
+           do jcell=1,nb
+              icell = i0 + jcell - 1
+              red_buf(jcell) = red_buf(jcell) + mcscat_meanint_thr(icell,ithr)
+              mcscat_meanint_thr(icell,ithr) = 0.d0
+           enddo
         enddo
         if(use_precomp_alpha) then
-           inv4piv = 1.d0 / (cellvolume(icell) * 12.566371d0)
-           mcscat_meanint(inu,icell) = mcscat_meanint(inu,icell) + dum * inv4piv
+           do jcell=1,nb
+              icell = i0 + jcell - 1
+              inv4piv = 1.d0 / (cellvolume(icell) * 12.566371d0)
+              mcscat_meanint(inu,icell) = mcscat_meanint(inu,icell) + red_buf(jcell) * inv4piv
+           enddo
         else
-           mcscat_meanint(inu,icell) = mcscat_meanint(inu,icell) + dum
+           do jcell=1,nb
+              icell = i0 + jcell - 1
+              mcscat_meanint(inu,icell) = mcscat_meanint(inu,icell) + red_buf(jcell)
+           enddo
         endif
      enddo
      !$OMP END PARALLEL DO
@@ -3435,6 +3567,12 @@ subroutine do_monte_carlo_scattering(params,ierror,resetseed,scatsrc,meanint)
   !!$ close(200)
 
   if(mc_emergency_break) then
+      if(use_scatsrc_locks) then
+         !$ do ilck=1,mc_nlocks
+         !$    call omp_destroy_lock(cell_locks(ilck)%lck)
+         !$ enddo
+         use_scatsrc_locks = .false.
+      endif
       if(allocated(mcscat_meanint_thr)) deallocate(mcscat_meanint_thr)
       use_meanint_thr = .false.
       nthreads_meanint = 0
@@ -3443,6 +3581,12 @@ subroutine do_monte_carlo_scattering(params,ierror,resetseed,scatsrc,meanint)
       return
   endif
   enddo
+  if(use_scatsrc_locks) then
+     !$ do ilck=1,mc_nlocks
+     !$    call omp_destroy_lock(cell_locks(ilck)%lck)
+     !$ enddo
+     use_scatsrc_locks = .false.
+  endif
   if(allocated(mcscat_meanint_thr)) deallocate(mcscat_meanint_thr)
   use_meanint_thr = .false.
   nthreads_meanint = 0
@@ -3836,8 +3980,8 @@ subroutine do_lambda_starlight_single_scattering(params,ierror,scatsrc,meanint)
                        dum = dum + dustdens(ispec,index) * kappa_s(inu,ispec)
                     enddo
                     scatsrc0 = dum * flux / fourpi
-                    mcscat_scatsrc_iquv(ray_inu,ray_index,1,1) =                   &
-                         mcscat_scatsrc_iquv(ray_inu,ray_index,1,1) + scatsrc0
+                    mcscat_scatsrc_iquv(1,1,ray_inu,ray_index) =                   &
+                         mcscat_scatsrc_iquv(1,1,ray_inu,ray_index) + scatsrc0
                  elseif((scattering_mode.eq.2).or.(scattering_mode.eq.3)) then
                     !
                     ! Anisotropic scattering: add only for the given directions
@@ -3846,8 +3990,8 @@ subroutine do_lambda_starlight_single_scattering(params,ierror,scatsrc,meanint)
                     ! The phase function must be done for each species separately
                     !
                     do ispec=1,dust_nr_species
-                       mcscat_scatsrc_iquv(ray_inu,ray_index,1,idir) =             &
-                            mcscat_scatsrc_iquv(ray_inu,ray_index,1,idir) +        &
+                       mcscat_scatsrc_iquv(1,idir,ray_inu,ray_index) =             &
+                            mcscat_scatsrc_iquv(1,idir,ray_inu,ray_index) +        &
                             mcscat_phasefunc(idir,ispec) * flux *                  &
                             dustdens(ispec,index) * kappa_s(inu,ispec) / fourpi
                     enddo
@@ -3899,8 +4043,8 @@ subroutine do_lambda_starlight_single_scattering(params,ierror,scatsrc,meanint)
                             zmatrix(:,ray_inu,5,ispec),                    &
                             zmatrix(:,ray_inu,6,ispec),                    &
                             src4)
-                       mcscat_scatsrc_iquv(ray_inu,ray_index,1:4,1) =      &
-                            mcscat_scatsrc_iquv(ray_inu,ray_index,1:4,1) + &
+                       mcscat_scatsrc_iquv(1:4,1,ray_inu,ray_index) =      &
+                            mcscat_scatsrc_iquv(1:4,1,ray_inu,ray_index) + &
                             dustdens(ispec,index) * src4(1:4)
                     enddo
                  else
@@ -4215,8 +4359,8 @@ subroutine do_lambda_starlight_single_scattering_simple(params,ierror,scatsrc,me
                     ! Isotropic scattering: simply add the source term
                     !
                     scatsrc0 = flux * albedo * alpha_tot / fourpi
-                    mcscat_scatsrc_iquv(ray_inu,ray_index,1,1) =                   &
-                         mcscat_scatsrc_iquv(ray_inu,ray_index,1,1) + scatsrc0
+                    mcscat_scatsrc_iquv(1,1,ray_inu,ray_index) =                   &
+                         mcscat_scatsrc_iquv(1,1,ray_inu,ray_index) + scatsrc0
                  elseif((scattering_mode.eq.2).or.(scattering_mode.eq.3)) then
                     !
                     ! Anisotropic scattering: add only for the given directions
@@ -4228,8 +4372,8 @@ subroutine do_lambda_starlight_single_scattering_simple(params,ierror,scatsrc,me
                     endif
                     do idir=1,mcscat_nrdirs
                        do ispec=1,dust_nr_species
-                          mcscat_scatsrc_iquv(ray_inu,ray_index,1,idir) =             &
-                               mcscat_scatsrc_iquv(ray_inu,ray_index,1,idir) +        &
+                          mcscat_scatsrc_iquv(1,idir,ray_inu,ray_index) =             &
+                               mcscat_scatsrc_iquv(1,idir,ray_inu,ray_index) +        &
                                mcscat_phasefunc(idir,ispec) * flux *                  &
                                dustdens(ispec,ray_index) * kappa_s(inu,ispec) / fourpi
                        enddo
@@ -4316,8 +4460,8 @@ subroutine do_lambda_starlight_single_scattering_simple(params,ierror,scatsrc,me
                                zmatrix(:,ray_inu,5,ispec),                    &
                                zmatrix(:,ray_inu,6,ispec),                    &
                                src4)
-                          mcscat_scatsrc_iquv(ray_inu,ray_index,1:4,idir) =       &
-                               mcscat_scatsrc_iquv(ray_inu,ray_index,1:4,idir)  + &
+                          mcscat_scatsrc_iquv(1:4,idir,ray_inu,ray_index) =       &
+                               mcscat_scatsrc_iquv(1:4,idir,ray_inu,ray_index)  + &
                                dustdens(ispec,ray_index) * src4(1:4)
                        enddo
                        !
@@ -4392,9 +4536,9 @@ subroutine walk_full_path_bjorkmanwood(params,ierror,ievent_phot)
   double precision :: dir(1:3),enold,albedo,dum,g,rn
   double precision :: pdirx,pdiry,pdirz,dirnewx,dirnewy,dirnewz
   double precision :: dir_perp,dir_planex,dir_planey,dummy,size
-  double precision :: mrw_dusttemp,mrw_energy,enthres,enerphot
+  double precision :: mrw_dusttemp,mrw_energy,mrw_energy0,mrw_dener,enthres,enerphot
   double precision :: pos(1:3),nrevents,cellx0(1:3),cellx1(1:3)
-  integer :: idir_cross,ilr_cross
+  integer :: idir_cross,ilr_cross,lidx
   integer :: ispec,iqactive,istar,icell,itemplate
   integer :: ibnd,bc_idir,bc_ilr,ix,iy,iz,illum
   integer :: index_prev,count_samecell,iddr,idim,icoord
@@ -5080,7 +5224,17 @@ subroutine walk_full_path_bjorkmanwood(params,ierror,ievent_phot)
      ! which is for optically very thick models not so dramatic, but
      ! for optically thin models it is wrong)
      !
-     mc_cumulener(1,ray_index) = mc_cumulener(1,ray_index) + energy
+     if(mc_nthreads.eq.1) then
+        mc_cumulener(1,ray_index) = mc_cumulener(1,ray_index) + energy
+     elseif(dust_nr_species.eq.1) then
+        !$OMP ATOMIC UPDATE
+        mc_cumulener(1,ray_index) = mc_cumulener(1,ray_index) + energy
+     else
+        lidx = mc_lock_idx(ray_index)
+        !$ call omp_set_lock(cell_locks(lidx)%lck)
+        mc_cumulener(1,ray_index) = mc_cumulener(1,ray_index) + energy
+        !$ call omp_unset_lock(cell_locks(lidx)%lck)
+     endif
      !
      ! Now call the do_absorption_event() to recalculate, if necessary,
      ! the dust temperature and find a new random direction.
@@ -5386,9 +5540,16 @@ subroutine walk_full_path_bjorkmanwood(params,ierror,ievent_phot)
            if((count_samecell.ge.params%mrw_count_trigger).or. &
                 mrw_cell_uses_mrw(ray_index)) then
               !
-              ! OpenMP: Lock this cell
+              ! Flush thread-local cached energy for this cell before MRW
               !
-              !$ call omp_set_lock(lock(ray_index))
+              if(use_bw_cache) call bw_cache_flush_cell(id,ray_index)
+              !
+              ! OpenMP: Lock this cell via striped lock table
+              !
+              lidx = mc_lock_idx(ray_index)
+              if(mc_nthreads.gt.1) then
+                 !$ call omp_set_lock(cell_locks(lidx)%lck)
+              endif
               !
               ! Set the dust temperature to -1, so that we can see if
               ! we have already calculated it or not (because we don't
@@ -5585,6 +5746,7 @@ subroutine walk_full_path_bjorkmanwood(params,ierror,ievent_phot)
                     !
                     ! ...yes we are inside the cell, so let's go 
                     !
+                    mrw_energy0 = mrw_energy
                     call modified_random_walk(cellx0,cellx1,pos,dir,mrw_energy,enerphot, &
                                    enthres,alpha_a_pm_tot,alpha_t_rm,params%mrw_gamma,   &
                                    icoord,idim,idir_cross,ilr_cross,nrevents,            &
@@ -5600,24 +5762,33 @@ subroutine walk_full_path_bjorkmanwood(params,ierror,ievent_phot)
                     dusttemp(:,ray_index) = mrw_dusttemp
                     !
                     ! We redistribute the energy over the dust species
+                    ! (for 1-species OpenMP, add the delta atomically so lockless
+                    ! continuous-absorption atomic updates from other threads are never lost).
                     !
-                    mrw_dcumen(:) = mc_cumulener(:,ray_index)
-                    do ispec=1,dust_nr_species
-                       mc_cumulener(ispec,ray_index) = mrw_energy *  &
-                            alpha_a_pm(ispec) / alpha_a_pm_tot
-                    enddo
-                    !
-                    ! We calculate the delta cumulener
-                    !
-                    mrw_dcumen(:) = mc_cumulener(:,ray_index) - mrw_dcumen(:)
-                    !
-                    ! Physically it should be impossible to have one of these
-                    ! becoming negative, but numerically you never know. In
-                    ! that case, put that to zero
-                    !
-                    do ispec=1,dust_nr_species
-                       if(mrw_dcumen(ispec).lt.0.d0) mrw_dcumen(ispec)=0.d0
-                    enddo
+                    if((dust_nr_species.eq.1).and.(mc_nthreads.gt.1)) then
+                       mrw_dener = mrw_energy - mrw_energy0
+                       !$OMP ATOMIC UPDATE
+                       mc_cumulener(1,ray_index) = mc_cumulener(1,ray_index) + mrw_dener
+                       mrw_dcumen(1) = max(mrw_dener, 0.d0)
+                    else
+                       mrw_dcumen(:) = mc_cumulener(:,ray_index)
+                       do ispec=1,dust_nr_species
+                          mc_cumulener(ispec,ray_index) = mrw_energy *  &
+                               alpha_a_pm(ispec) / alpha_a_pm_tot
+                       enddo
+                       !
+                       ! We calculate the delta cumulener
+                       !
+                       mrw_dcumen(:) = mc_cumulener(:,ray_index) - mrw_dcumen(:)
+                       !
+                       ! Physically it should be impossible to have one of these
+                       ! becoming negative, but numerically you never know. In
+                       ! that case, put that to zero
+                       !
+                       do ispec=1,dust_nr_species
+                          if(mrw_dcumen(ispec).lt.0.d0) mrw_dcumen(ispec)=0.d0
+                       enddo
+                    endif
                     !
                     ! We draw a random frequency based on the current temperature
                     ! of the dust in the cell. We use again the dB_nu(T)/dT as the
@@ -5673,7 +5844,9 @@ subroutine walk_full_path_bjorkmanwood(params,ierror,ievent_phot)
               !
               ! OpenMP unlock
               !
-              !$ call omp_unset_lock(lock(ray_index));
+              if(mc_nthreads.gt.1) then
+                 !$ call omp_unset_lock(cell_locks(lidx)%lck)
+              endif
               !
            endif
         endif
@@ -6492,13 +6665,19 @@ subroutine walk_cells_thermal(params,taupath,iqactive,arrived, &
                               therm,ispecc,ierror)
   implicit none
   type(mc_params) :: params
-  integer :: iqactive,ispec,ierror,ispecc,idir
+  integer :: iqactive,ispec,ierror,ispecc,idir,lidx
   doubleprecision :: taupath,fr
-  doubleprecision :: tau,dtau,albedo,absorb,dum,scatsrc0,costheta
-  doubleprecision :: dexp,dener,ds,dummy,alpha_tot,g,rn,dss,src4(1:4)
+  doubleprecision :: tau,dtau,albedo,dum
+  doubleprecision :: dener1,ds,alpha_tot,rn,dss
   logical :: ok,arrived,therm
   doubleprecision :: prev_x,prev_y,prev_z
-  !$ logical::continue
+  doubleprecision :: rx,ry,rz,rdx,rdy,rdz,rds,dsend_loc,ener_loc
+  doubleprecision :: inv_dx,inv_dy,inv_dz,aa_tot,as_tot
+  doubleprecision :: aa_loc(dust_nr_species),as_loc(dust_nr_species)
+  doubleprecision :: alphacum_loc(dust_nr_species+1)
+  integer :: ridx,ridx_next,rinu,tid,ix,iy,iz,ix_prev,iy_prev,iz_prev
+  logical :: has_spheres,reg_spher,reg_cart,do_stats
+  type(amrray_spher_cache) :: scache
   !
   ! Reset
   !
@@ -6508,307 +6687,321 @@ subroutine walk_cells_thermal(params,taupath,iqactive,arrived, &
   ! Default
   !
   mc_photon_destroyed = .false.
-  arrived  = .false.
+  arrived   = .false.
+  dsend_loc = 1d99
+  ray_dsend = dsend_loc
   !
-  ! In this subroutine we will not make use of the amrray option to
-  ! advance only partly within a cell. We will check here if we have
-  ! an event within this cell and compute here the location of this
-  ! event. Therefore the ray_dsend is set to 1d99.
+  ! Copy threadprivate ray state into local stack variables ONCE (zero-TLS inner loop)
   !
-  ray_dsend = 1d99
+  rx       = ray_cart_x
+  ry       = ray_cart_y
+  rz       = ray_cart_z
+  rdx      = ray_cart_dirx
+  rdy      = ray_cart_diry
+  rdz      = ray_cart_dirz
+  ridx     = ray_index
+  rinu     = ray_inu
+  ener_loc = energy
+  tid      = id
+  do_stats = (params%debug_write_stats.ne.0)
+  has_spheres = allocated(amrray_spheres_sphidx)
+  reg_spher   = (.not.amr_tree_present).and.(igrid_type.lt.100).and. &
+                (igrid_coord.ge.100).and.(igrid_coord.lt.200).and.(.not.has_spheres)
+  reg_cart    = (.not.amr_tree_present).and.(igrid_type.lt.100).and. &
+                (igrid_coord.lt.100).and.(.not.has_spheres)
+  scache%valid = .false.
+  ix = -1; iy = -1; iz = -1
+  if(.not.amr_tree_present) then
+     ix = amrray_ix_curr; iy = amrray_iy_curr; iz = amrray_iz_curr
+     if(ridx.gt.0) then
+        if((ix.le.0).or.(ix.gt.amr_grid_nx).or.(iy.le.0).or.(iy.gt.amr_grid_ny).or. &
+           (iz.le.0).or.(iz.gt.amr_grid_nz).or. &
+           ((ix + ((iy-1) + (iz-1)*amr_grid_ny)*amr_grid_nx).ne.ridx)) then
+           call amr_regular_get_ixyz(ridx,ix,iy,iz)
+        endif
+     endif
+  endif
+  if(reg_cart) then
+     if(rdx.ne.0.d0) then; inv_dx = 1.d0 / rdx; else; inv_dx = 0.d0; endif
+     if(rdy.ne.0.d0) then; inv_dy = 1.d0 / rdy; else; inv_dy = 0.d0; endif
+     if(rdz.ne.0.d0) then; inv_dz = 1.d0 / rdz; else; inv_dz = 0.d0; endif
+  endif
   !
-  ! Now do the loop
+  ! Now do the loop (zero-TLS when inside a regular spherical or Cartesian grid)
   !
   ok = .true.
   do while(ok)
-     !
-     ! For cell photon statistics, increase the counter
-     !
-     if(params%debug_write_stats.ne.0) then
-        if(ray_index.ge.1) then
+     if(do_stats) then
+        if(ridx.ge.1) then
            !$OMP CRITICAL (mc_stats_crit)
-           if(mc_iphotcurr.gt.mc_ilastphot(ray_index)) then
-              mc_iphotcount(ray_index) = mc_iphotcount(ray_index) + 1
-              mc_ilastphot(ray_index)  = mc_iphotcurr
+           if(mc_iphotcurr.gt.mc_ilastphot(ridx)) then
+              mc_iphotcount(ridx) = mc_iphotcount(ridx) + 1
+              mc_ilastphot(ridx)  = mc_iphotcurr
            endif
            !$OMP END CRITICAL (mc_stats_crit)
         endif
      endif
      !
-     ! Back up the current position
+     ! Back up current position and cell indices
      !
-     prev_x     = ray_cart_x
-     prev_y     = ray_cart_y
-     prev_z     = ray_cart_z
+     prev_x  = rx; prev_y  = ry; prev_z  = rz
+     ix_prev = ix; iy_prev = iy; iz_prev = iz
      !
-     ! Find new position
+     ! Advance to next cell wall
      !
-     if(igrid_type.lt.100) then 
-        !
-        ! We use a regular or AMR grid
-        !
-        if(igrid_coord.lt.100) then
-           !
-           ! We use cartesian coordinates
-           !
-           call amrray_find_next_location_cart(ray_dsend,            &
-                ray_cart_x,ray_cart_y,ray_cart_z,                    &
-                ray_cart_dirx,ray_cart_diry,ray_cart_dirz,           &
-                ray_index,ray_indexnext,ray_ds,arrived,ierror)
-        elseif(igrid_coord.lt.200) then
-           !
-           ! We use spherical coordinates
-           !
-           call amrray_find_next_location_spher(ray_dsend,           &
-                ray_cart_x,ray_cart_y,ray_cart_z,                    &
-                ray_cart_dirx,ray_cart_diry,ray_cart_dirz,           &
-                ray_index,ray_indexnext,ray_ds,arrived,ierror)
+     if(reg_spher.and.(ridx.gt.0)) then
+        call amrray_step_spher_reg(dsend_loc,rx,ry,rz,rdx,rdy,rdz, &
+             ix,iy,iz,ridx,ridx_next,rds,arrived,ierror,scache)
+     elseif(reg_cart.and.(ridx.gt.0)) then
+        call amrray_step_cart_reg(dsend_loc,rx,ry,rz,rdx,rdy,rdz, &
+             inv_dx,inv_dy,inv_dz,ix,iy,iz,ridx,ridx_next,rds,arrived,ierror)
+     else
+        ! Fallback for vacuum entry/cavity, AMR tree, or finite stellar spheres
+        ray_cart_x    = rx;  ray_cart_y    = ry;  ray_cart_z    = rz
+        ray_cart_dirx = rdx; ray_cart_diry = rdy; ray_cart_dirz = rdz
+        ray_index     = ridx
+        if(.not.amr_tree_present) then
+           amrray_ix_curr = ix; amrray_iy_curr = iy; amrray_iz_curr = iz
+        endif
+        if(igrid_type.lt.100) then
+           if(igrid_coord.lt.100) then
+              call amrray_find_next_location_cart(dsend_loc,          &
+                   ray_cart_x,ray_cart_y,ray_cart_z,                  &
+                   ray_cart_dirx,ray_cart_diry,ray_cart_dirz,         &
+                   ray_index,ray_indexnext,ray_ds,arrived,ierror)
+           elseif(igrid_coord.lt.200) then
+              call amrray_find_next_location_spher(dsend_loc,         &
+                   ray_cart_x,ray_cart_y,ray_cart_z,                  &
+                   ray_cart_dirx,ray_cart_diry,ray_cart_dirz,         &
+                   ray_index,ray_indexnext,ray_ds,arrived,ierror)
+           else
+              write(stdo,*) 'ERROR: Cylindrical coordinates not yet implemented'
+              stop
+           endif
+           if(amrray_ispherehit.lt.0) then
+              mc_photon_destroyed = .true.
+              arrived             = .true.
+           else
+              mc_photon_destroyed = .false.
+           endif
         else
-           write(stdo,*) 'ERROR: Cylindrical coordinates not yet implemented'
+           write(stdo,*) 'SORRY: Delaunay or Voronoi grids not yet implemented'
            stop
         endif
-        !
-        ! In case stars are treated as spheres, copy this information
-        ! Note that later we will check if the photon may have reached
-        ! its end point (an absorption/scattering event) before reaching
-        ! the sphere or a grid wall. In that case, mc_photon_destroyed
-        ! will be reset to .false., see below.
-        !
-        if(amrray_ispherehit.lt.0) then
-           mc_photon_destroyed = .true.
-           arrived             = .true.    ! To end this segment and return
-        else
-           mc_photon_destroyed = .false.
+        rx        = ray_cart_x;    ry        = ray_cart_y;    rz        = ray_cart_z
+        rdx       = ray_cart_dirx; rdy       = ray_cart_diry; rdz       = ray_cart_dirz
+        ridx      = ray_index;     ridx_next = ray_indexnext; rds       = ray_ds
+        if(.not.amr_tree_present) then
+           ix_prev = amrray_ix_curr; iy_prev = amrray_iy_curr; iz_prev = amrray_iz_curr
+           ix      = amrray_ix_next; iy      = amrray_iy_next; iz      = amrray_iz_next
         endif
-        !
-     else
-        write(stdo,*) 'SORRY: Delaunay or Voronoi grids not yet implemented'
-        stop
+        scache%valid = .false.
      endif
      !
-     ! If error, return
+     ! If error, sync state and return
      !
      if(ierror.ne.0) then
+        ray_cart_x    = rx;  ray_cart_y    = ry;  ray_cart_z    = rz
+        ray_cart_dirx = rdx; ray_cart_diry = rdy; ray_cart_dirz = rdz
+        ray_index     = ridx; ray_indexnext = ridx_next; ray_ds = rds
+        if(.not.amr_tree_present) then
+           amrray_ix_curr = ix_prev; amrray_iy_curr = iy_prev; amrray_iz_curr = iz_prev
+        endif
         return
      endif
      !
-     ! Path length
-     ! 
-     ! ######### CHECK: WHY NOT USE ray_ds ??? ########
+     ! Compute cell opacities & optical depth step using transposed tables
      !
-     ds   = sqrt( (ray_cart_x-prev_x)**2 + (ray_cart_y-prev_y)**2 + (ray_cart_z-prev_z)**2 )
-     !
-     ! Compute the alpha's, dtau, albedo and absorb
-     !
-     ! NOTE: For non-Cartesian coordinates it can happen that we have not
-     !       yet arrived, but are currently not in a cell either. Hence 
-     !       we need to check if ray_index.ge.1
-     !
-     if(ray_index.ge.1) then
-        alpha_a_tot = 0.d0
-        alpha_s_tot = 0.d0
+     if(ridx.ge.1) then
+        ds     = rds
+        aa_tot = 0.d0
+        as_tot = 0.d0
         do ispec=1,dust_nr_species
-           alpha_a(ispec) = dustdens(ispec,ray_index) * kappa_a(ray_inu,ispec)
-           alpha_s(ispec) = dustdens(ispec,ray_index) * kappa_s(ray_inu,ispec)
-           alpha_a_tot    = alpha_a_tot + alpha_a(ispec)
-           alpha_s_tot    = alpha_s_tot + alpha_s(ispec)
+           aa_loc(ispec) = dustdens(ispec,ridx) * mc_kappa_a_t(ispec,rinu)
+           as_loc(ispec) = dustdens(ispec,ridx) * mc_kappa_s_t(ispec,rinu)
+           aa_tot        = aa_tot + aa_loc(ispec)
+           as_tot        = as_tot + as_loc(ispec)
         enddo
-        alpha_tot = alpha_a_tot + alpha_s_tot
-        albedo    = alpha_s_tot / alpha_tot
-        dtau      = alpha_tot * ds
+        alpha_tot = aa_tot + as_tot
+        if(alpha_tot.gt.0.d0) then
+           albedo = as_tot / alpha_tot
+        else
+           albedo = 0.d0
+        endif
+        dtau = alpha_tot * ds
      else
-        do ispec=1,dust_nr_species
-           alpha_a(ispec) = 0.d0
-           alpha_s(ispec) = 0.d0
-        enddo
-        alpha_a_tot = 0.d0
-        alpha_s_tot = 0.d0
-        alpha_tot   = 0.d0
-        albedo      = 0.d0
-        dtau        = 0.d0
+        ds        = 0.d0
+        aa_tot    = 0.d0
+        as_tot    = 0.d0
+        alpha_tot = 0.d0
+        albedo    = 0.d0
+        dtau      = 0.d0
      endif
-     absorb = 1.d0 - albedo
      !
-     ! Check if we already reached the end point
+     ! Check if we already reached the end point (absorption/scattering event)
      !
      if(tau+dtau.ge.taupath) then
-        !
-        ! Yes: reached the end point, i.e. reached new scattering or
-        ! absorption event
-        !
-        ! Check...
-        !
         if(debug_check_all.eq.1) then
-           if(ray_index.lt.1) stop 94001
+           if(ridx.lt.1) stop 94001
            if(dtau.eq.0.d0) stop 94002
-           if(alpha_a_tot.eq.0.d0) stop 94003
+           if(aa_tot.eq.0.d0) stop 94003
         endif
-        !
-        ! Compute the fraction of the segment we have advanced
-        !
-        fr     = (taupath-tau)/dtau
-        dss    = fr * ds
-        !
-        ! Add energy to cell
-        !
-        dum = absorb * (taupath-tau) * energy / alpha_a_tot
-        !$ call omp_set_lock(lock(ray_index))
+        fr  = (taupath - tau) / dtau
+        dss = fr * ds
+        dum = dss * ener_loc
         if(iqactive.le.0) then
-           do ispec=1,dust_nr_species
-              mc_cumulener(ispec,ray_index) = mc_cumulener(ispec,ray_index) +  &
-                   dum * alpha_a(ispec) 
-           enddo
+           if(aa_tot.gt.0.d0) then
+              if(mc_nthreads.eq.1) then
+                 do ispec=1,dust_nr_species
+                    mc_cumulener(ispec,ridx) = mc_cumulener(ispec,ridx) + dum * aa_loc(ispec)
+                 enddo
+              elseif(dust_nr_species.eq.1) then
+                 dener1 = dum * aa_loc(1)
+                 !$OMP ATOMIC UPDATE
+                 mc_cumulener(1,ridx) = mc_cumulener(1,ridx) + dener1
+              elseif(use_bw_cache) then
+                 call bw_cache_add(tid,ridx,dum,aa_loc)
+              else
+                 lidx = mc_lock_idx(ridx)
+                 !$ call omp_set_lock(cell_locks(lidx)%lck)
+                 do ispec=1,dust_nr_species
+                    mc_cumulener(ispec,ridx) = mc_cumulener(ispec,ridx) + dum * aa_loc(ispec)
+                 enddo
+                 !$ call omp_unset_lock(cell_locks(lidx)%lck)
+              endif
+           endif
         else
+           lidx = mc_lock_idx(ridx)
+           if(mc_nthreads.gt.1) then
+              !$ call omp_set_lock(cell_locks(lidx)%lck)
+           endif
            do ispec=1,dust_nr_species
-              if(dust_quantum(ispec).eq.0) then 
-                 mc_cumulener(ispec,ray_index) = mc_cumulener(ispec,ray_index) +  &
-                      dum * alpha_a(ispec) 
+              if(dust_quantum(ispec).eq.0) then
+                 mc_cumulener(ispec,ridx) = mc_cumulener(ispec,ridx) + dum * aa_loc(ispec)
               endif
            enddo
+           miquant(rinu,ridx) = miquant(rinu,ridx) + &
+                (taupath - tau) * ener_loc / &
+                (cellvolume(ridx) * freq_dnu(rinu) * alpha_tot * 12.566371d0)
+           if(mc_nthreads.gt.1) then
+              !$ call omp_unset_lock(cell_locks(lidx)%lck)
+           endif
         endif
         !
-        ! Add photons to mean intensity of 
-        ! primary (quantum-heating) photons
+        ! Compute event location and sync back to threadprivate globals
         !
-        if(iqactive.ne.0) then
-           miquant(ray_inu,ray_index) = miquant(ray_inu,ray_index) +               &
-                   (taupath-tau) * energy /                                        &
-                   ( cellvolume(ray_index) * freq_dnu(ray_inu) *                   &
-                     alpha_tot * 12.566371d0 )
+        ray_cart_x    = prev_x + fr * (rx - prev_x)
+        ray_cart_y    = prev_y + fr * (ry - prev_y)
+        ray_cart_z    = prev_z + fr * (rz - prev_z)
+        ray_cart_dirx = rdx
+        ray_cart_diry = rdy
+        ray_cart_dirz = rdz
+        ray_index     = ridx
+        ray_indexnext = ridx_next
+        ray_ds        = rds
+        if(.not.amr_tree_present) then
+           amrray_ix_curr = ix_prev
+           amrray_iy_curr = iy_prev
+           amrray_iz_curr = iz_prev
         endif
-        !$ call omp_unset_lock(lock(ray_index))
         !
-        ! Compute the location of this point
-        !
-        ray_cart_x = prev_x + fr * ( ray_cart_x - prev_x )
-        ray_cart_y = prev_y + fr * ( ray_cart_y - prev_y )
-        ray_cart_z = prev_z + fr * ( ray_cart_z - prev_z )
-        !
-        ! Here we determine if it was an absorption or a scattering
-        ! event. 
+        ! Determine absorption vs scattering
         !
         rn    = ran2(iseed)
         therm = (rn.ge.albedo)
         if(therm) then
-           !
-           ! It was absorption. We do not need to know ispecc. Put it to zero, for safety.
-           !
            ispecc = 0
         else
-           !
-           ! It was a scattering event.
-           !
            if(scattering_mode.gt.1) then
-              !
-              ! For anisotropic scattering we need to know off which dust species
-              ! the photon has scattered. Determine this here, and call it ispecc.
-              !
-              alphacum(1) = 0.d0
+              alphacum_loc(1) = 0.d0
               do ispec=1,dust_nr_species
-                 alphacum(ispec+1) = alphacum(ispec) + alpha_s(ispec)
+                 alphacum_loc(ispec+1) = alphacum_loc(ispec) + as_loc(ispec)
               enddo
-              if(alphacum(dust_nr_species+1).le.0.d0) stop 2244
+              if(alphacum_loc(dust_nr_species+1).le.0.d0) stop 2244
               do ispec=1,dust_nr_species
-                 alphacum(ispec) = alphacum(ispec) / alphacum(dust_nr_species+1)
+                 alphacum_loc(ispec) = alphacum_loc(ispec) / alphacum_loc(dust_nr_species+1)
               enddo
-              alphacum(dust_nr_species+1) = 1.d0
+              alphacum_loc(dust_nr_species+1) = 1.d0
               rn = ran2(iseed)
-              call hunt(alphacum,dust_nr_species+1,rn,ispecc)
+              call hunt(alphacum_loc,dust_nr_species+1,rn,ispecc)
               if((ispecc.lt.1).or.(ispecc.gt.dust_nr_species)) stop 7266
            else
-              rn = ran2(iseed)   ! NOTE: This is not necessary, but is just
-                                 !       there to pass the selftest. 
-                                 !       See notes 15.11.09 in Radmc_3D_LOG.txt
-              ispecc=0    ! Force error (with array bound check) if accidently used
+              rn     = ran2(iseed)
+              ispecc = 0
            endif
         endif
-        !
-        ! Done with this segment of the random walk, so return and 
-        ! handle the scattering or absorption event
-        !
-        arrived = .false.
+        arrived             = .false.
         mc_photon_destroyed = .false.
         return
-        !
      endif
      !
-     ! Endpoint of this segment.
+     ! Full cell crossing: deposit continuous absorption energy
      !
-     if(ray_index.ge.1) then
-        !
-        ! We are in a cell. So add energy to cell
-        !
-        dum = absorb * dtau * energy / alpha_a_tot
-        !$ call omp_set_lock(lock(ray_index))
-        do ispec=1,dust_nr_species
-           if((dust_quantum(ispec).eq.0).or.(iqactive.le.0)) then 
-              mc_cumulener(ispec,ray_index) =                          &
-                   mc_cumulener(ispec,ray_index) + dum * alpha_a(ispec) 
-           endif
-        enddo
-        !
-        ! Add photons to mean intensity of 
-        ! primary (quantum-heating) photons
-        !             
-        if(iqactive.ne.0) then
-           miquant(ray_inu,ray_index) = miquant(ray_inu,ray_index) +   &
-                   dtau * energy /                                     &
-                   ( cellvolume(ray_index) * freq_dnu(ray_inu) *       &
-                     alpha_tot * 12.566371d0 )
-        endif
-        !$ call omp_unset_lock(lock(ray_index))
-     endif
-     !
-     ! Increase the tau
-     !
-     tau = tau + dtau
-     !
-     ! Now make next cell the current cell
-     !
-     ray_index = ray_indexnext
-     !
-     ! Do the same for the pointers.
-     ! This is grid type dependent.
-     !
-     if(igrid_type.lt.100) then
-        !
-        ! AMR type grid
-        !
-        if(ray_index.gt.0) then
-           !
-           ! We are in a cell
-           !
-           if(amr_tree_present) then
-              amrray_cell => amr_index_to_leaf(ray_index)%link
-           else
-              amrray_ix_curr = amrray_ix_next
-              amrray_iy_curr = amrray_iy_next
-              amrray_iz_curr = amrray_iz_next
+     if(ridx.ge.1) then
+        dum = ds * ener_loc
+        if(iqactive.le.0) then
+           if(aa_tot.gt.0.d0) then
+              if(mc_nthreads.eq.1) then
+                 do ispec=1,dust_nr_species
+                    mc_cumulener(ispec,ridx) = mc_cumulener(ispec,ridx) + dum * aa_loc(ispec)
+                 enddo
+              elseif(dust_nr_species.eq.1) then
+                 dener1 = dum * aa_loc(1)
+                 !$OMP ATOMIC UPDATE
+                 mc_cumulener(1,ridx) = mc_cumulener(1,ridx) + dener1
+              elseif(use_bw_cache) then
+                 call bw_cache_add(tid,ridx,dum,aa_loc)
+              else
+                 lidx = mc_lock_idx(ridx)
+                 !$ call omp_set_lock(cell_locks(lidx)%lck)
+                 do ispec=1,dust_nr_species
+                    mc_cumulener(ispec,ridx) = mc_cumulener(ispec,ridx) + dum * aa_loc(ispec)
+                 enddo
+                 !$ call omp_unset_lock(cell_locks(lidx)%lck)
+              endif
            endif
         else
-           nullify(amrray_cell)
-           amrray_ix_curr = -1
-           amrray_iy_curr = -1
-           amrray_iz_curr = -1
+           lidx = mc_lock_idx(ridx)
+           if(mc_nthreads.gt.1) then
+              !$ call omp_set_lock(cell_locks(lidx)%lck)
+           endif
+           do ispec=1,dust_nr_species
+              if(dust_quantum(ispec).eq.0) then
+                 mc_cumulener(ispec,ridx) = mc_cumulener(ispec,ridx) + dum * aa_loc(ispec)
+              endif
+           enddo
+           miquant(rinu,ridx) = miquant(rinu,ridx) + &
+                dtau * ener_loc / &
+                (cellvolume(ridx) * freq_dnu(rinu) * alpha_tot * 12.566371d0)
+           if(mc_nthreads.gt.1) then
+              !$ call omp_unset_lock(cell_locks(lidx)%lck)
+           endif
         endif
-     else
-        write(stdo,*) 'ERROR: This grid type not yet implemented'
-        stop
      endif
      !
-     ! Now, if this new/next segment goes off to infinity, then
-     ! we are done.
+     ! Advance tau and cell index
+     !
+     tau  = tau + dtau
+     ridx = ridx_next
+     if(amr_tree_present) then
+        if(ridx.gt.0) then
+           amrray_cell => amr_index_to_leaf(ridx)%link
+        else
+           nullify(amrray_cell)
+        endif
+     endif
+     !
+     ! If escaped to infinity (or hit stellar sphere), sync globals and return
      !
      if(arrived) then
-        !
-        ! We escaped to infinity. 
-        !
-        ! OpenMP Parallellization: Lock is already released.
-        ! BUGFIX 23.02.2017
-        !
+        ray_cart_x    = rx;  ray_cart_y    = ry;  ray_cart_z    = rz
+        ray_cart_dirx = rdx; ray_cart_diry = rdy; ray_cart_dirz = rdz
+        ray_index     = ridx; ray_indexnext = ridx_next; ray_ds = rds
+        if(.not.amr_tree_present) then
+           amrray_ix_curr = ix; amrray_iy_curr = iy; amrray_iz_curr = iz
+        endif
         return
      endif
-     !
   enddo
   !
 end subroutine walk_cells_thermal
@@ -6840,6 +7033,14 @@ subroutine walk_cells_scat(params,taupath,ener,inu,arrived,ispecc,ierror)
   doubleprecision :: xbk,ybk,cosphievent,sinphievent
   doubleprecision :: deltaphi,cosdphi,sindphi,scatsrc_add
   integer :: idirs,istokes
+  doubleprecision :: rx,ry,rz,rdx,rdy,rdz,rds,dsend_loc,ener_limit
+  doubleprecision :: inv_dx,inv_dy,inv_dz,aa_tot,as_tot
+  doubleprecision :: aa_loc(dust_nr_species),as_loc(dust_nr_species)
+  doubleprecision :: alphacum_loc(dust_nr_species+1)
+  integer :: ridx,ridx_next,rinu,tid,ix,iy,iz,ix_prev,iy_prev,iz_prev
+  logical :: has_spheres,reg_spher,reg_cart,do_stats
+  logical :: in_selectscat,has_scatsrc,has_meanint
+  type(amrray_spher_cache) :: scache
   !
   ! Reset
   !
@@ -6849,15 +7050,50 @@ subroutine walk_cells_scat(params,taupath,ener,inu,arrived,ispecc,ierror)
   ! Default
   !
   mc_photon_destroyed = .false.
-  arrived  = .false.
-  ray_inu  = inu
+  arrived   = .false.
+  ray_inu   = inu
+  dsend_loc = 1d99
+  ray_dsend = dsend_loc
   !
-  ! In this subroutine we will not make use of the amrray option to
-  ! advance only partly within a cell. We will check here if we have
-  ! an event within this cell and compute here the location of this
-  ! event. Therefore the ray_dsend is set to 1d99.
+  ! Copy threadprivate ray state into local stack variables ONCE (zero-TLS inner loop)
   !
-  ray_dsend = 1d99
+  rx            = ray_cart_x
+  ry            = ray_cart_y
+  rz            = ray_cart_z
+  rdx           = ray_cart_dirx
+  rdy           = ray_cart_diry
+  rdz           = ray_cart_dirz
+  ridx          = ray_index
+  rinu          = inu
+  tid           = id
+  ener_limit    = mc_scat_energy_rellimit * energy
+  do_stats      = (params%debug_write_stats.ne.0)
+  in_selectscat = (selectscat_iscat.ge.selectscat_iscat_first).and. &
+                  (selectscat_iscat.le.selectscat_iscat_last)
+  has_scatsrc   = allocated(mcscat_scatsrc_iquv)
+  has_meanint   = allocated(mcscat_meanint)
+  has_spheres   = allocated(amrray_spheres_sphidx)
+  reg_spher     = (.not.amr_tree_present).and.(igrid_type.lt.100).and. &
+                  (igrid_coord.ge.100).and.(igrid_coord.lt.200).and.(.not.has_spheres)
+  reg_cart      = (.not.amr_tree_present).and.(igrid_type.lt.100).and. &
+                  (igrid_coord.lt.100).and.(.not.has_spheres)
+  scache%valid  = .false.
+  ix = -1; iy = -1; iz = -1
+  if(.not.amr_tree_present) then
+     ix = amrray_ix_curr; iy = amrray_iy_curr; iz = amrray_iz_curr
+     if(ridx.gt.0) then
+        if((ix.le.0).or.(ix.gt.amr_grid_nx).or.(iy.le.0).or.(iy.gt.amr_grid_ny).or. &
+           (iz.le.0).or.(iz.gt.amr_grid_nz).or. &
+           ((ix + ((iy-1) + (iz-1)*amr_grid_ny)*amr_grid_nx).ne.ridx)) then
+           call amr_regular_get_ixyz(ridx,ix,iy,iz)
+        endif
+     endif
+  endif
+  if(reg_cart) then
+     if(rdx.ne.0.d0) then; inv_dx = 1.d0 / rdx; else; inv_dx = 0.d0; endif
+     if(rdy.ne.0.d0) then; inv_dy = 1.d0 / rdy; else; inv_dy = 0.d0; endif
+     if(rdz.ne.0.d0) then; inv_dz = 1.d0 / rdz; else; inv_dz = 0.d0; endif
+  endif
   !
   ! If we have scattering included (sort of logical we have it included),
   ! then we can pre-compute the phase functions for all dust species.
@@ -6909,28 +7145,20 @@ subroutine walk_cells_scat(params,taupath,ener,inu,arrived,ispecc,ierror)
   !
   ok = .true.
   do while(ok)
-     !
-     ! For cell photon statistics, increase the counter
-     !
-     if(params%debug_write_stats.ne.0) then
-        if(ray_index.ge.1) then
+     if(do_stats) then
+        if(ridx.ge.1) then
            !$OMP CRITICAL (mc_stats_crit)
-           if(mc_iphotcurr.gt.mc_ilastphot(ray_index)) then
-              mc_iphotcount(ray_index) = mc_iphotcount(ray_index) + 1
-              mc_ilastphot(ray_index)  = mc_iphotcurr
+           if(mc_iphotcurr.gt.mc_ilastphot(ridx)) then
+              mc_iphotcount(ridx) = mc_iphotcount(ridx) + 1
+              mc_ilastphot(ridx)  = mc_iphotcurr
            endif
            !$OMP END CRITICAL (mc_stats_crit)
         endif
      endif
      !
      if(debug_check_all.eq.1) then
-        if(ray_index.ge.1) then
+        if(ridx.ge.1) then
            if(igrid_type.lt.100) then
-              !
-              ! AMR grid
-              !
-              ! Get the cell walls
-              !
               if(amr_tree_present) then
                  if(.not.associated(amrray_cell)) stop 7270
                  do iddr=1,3
@@ -6938,481 +7166,193 @@ subroutine walk_cells_scat(params,taupath,ener,inu,arrived,ispecc,ierror)
                     axi(2,iddr) = amr_finegrid_xi(amrray_cell%ixyzf(iddr)+1,iddr,amrray_cell%level)
                  enddo
               else
-                 if(amrray_ix_curr.le.0) stop 7270
-                 axi(1,1) = amr_finegrid_xi(amrray_ix_curr,1,0)
-                 axi(2,1) = amr_finegrid_xi(amrray_ix_curr+1,1,0)
-                 axi(1,2) = amr_finegrid_xi(amrray_iy_curr,2,0)
-                 axi(2,2) = amr_finegrid_xi(amrray_iy_curr+1,2,0)
-                 axi(1,3) = amr_finegrid_xi(amrray_iz_curr,3,0)
-                 axi(2,3) = amr_finegrid_xi(amrray_iz_curr+1,3,0)
+                 if(ix.le.0) stop 7270
+                 axi(1,1) = amr_finegrid_xi(ix,1,0); axi(2,1) = amr_finegrid_xi(ix+1,1,0)
+                 axi(1,2) = amr_finegrid_xi(iy,2,0); axi(2,2) = amr_finegrid_xi(iy+1,2,0)
+                 axi(1,3) = amr_finegrid_xi(iz,3,0); axi(2,3) = amr_finegrid_xi(iz+1,3,0)
               endif
-              !
               if(igrid_coord.lt.100) then
-                 !
-                 ! Cartesian coordinates
-                 !
-                 if((ray_cart_x.lt.axi(1,1)).or.(ray_cart_x.gt.axi(2,1)).or. &
-                    (ray_cart_y.lt.axi(1,2)).or.(ray_cart_y.gt.axi(2,2)).or. &
-                    (ray_cart_z.lt.axi(1,3)).or.(ray_cart_z.gt.axi(2,3))) then
+                 if((rx.lt.axi(1,1)).or.(rx.gt.axi(2,1)).or. &
+                    (ry.lt.axi(1,2)).or.(ry.gt.axi(2,2)).or. &
+                    (rz.lt.axi(1,3)).or.(rz.gt.axi(2,3))) then
                     write(stdo,*) 'INTERNAL ERROR: Point outside of cell in montecarlo module'
-                    write(stdo,*) ray_cart_x,axi(1,1),axi(2,1)
-                    write(stdo,*) ray_cart_y,axi(1,2),axi(2,2)
-                    write(stdo,*) ray_cart_z,axi(1,3),axi(2,3)
+                    write(stdo,*) rx,axi(1,1),axi(2,1)
+                    write(stdo,*) ry,axi(1,2),axi(2,2)
+                    write(stdo,*) rz,axi(1,3),axi(2,3)
                     stop
                  endif
               else
-                 !
-                 ! These coordiantes not yet active
-                 !
                  write(stdo,*) 'INTERNAL ERROR: Non-Cart coordinates not yet implemented'
-                 stop 
+                 stop
               endif
            else
-              !
-              ! Unstructured grids not yet active
-              !
               write(stdo,*) 'INTERNAL ERROR: Unstructured grids not yet implemented'
-              stop            
+              stop
            endif
         endif
      endif
      !
-     ! For cell photon statistics, increase the counter
+     ! Back up current position and cell indices
      !
-     if(params%debug_write_stats.ne.0) then
-        if(ray_index.ge.1) then
-           !$OMP CRITICAL (mc_stats_crit)
-           if(mc_iphotcurr.gt.mc_ilastphot(ray_index)) then
-              mc_iphotcount(ray_index) = mc_iphotcount(ray_index) + 1
-              mc_ilastphot(ray_index)  = mc_iphotcurr
-           endif
-           !$OMP END CRITICAL (mc_stats_crit)
+     prev_x  = rx; prev_y  = ry; prev_z  = rz
+     ix_prev = ix; iy_prev = iy; iz_prev = iz
+     !
+     ! Advance to next cell wall (zero-TLS fast path on regular grids)
+     !
+     if(reg_spher.and.(ridx.gt.0)) then
+        call amrray_step_spher_reg(dsend_loc,rx,ry,rz,rdx,rdy,rdz, &
+             ix,iy,iz,ridx,ridx_next,rds,arrived,ierror,scache)
+     elseif(reg_cart.and.(ridx.gt.0)) then
+        call amrray_step_cart_reg(dsend_loc,rx,ry,rz,rdx,rdy,rdz, &
+             inv_dx,inv_dy,inv_dz,ix,iy,iz,ridx,ridx_next,rds,arrived,ierror)
+     else
+        ray_cart_x    = rx;  ray_cart_y    = ry;  ray_cart_z    = rz
+        ray_cart_dirx = rdx; ray_cart_diry = rdy; ray_cart_dirz = rdz
+        ray_index     = ridx
+        if(.not.amr_tree_present) then
+           amrray_ix_curr = ix; amrray_iy_curr = iy; amrray_iz_curr = iz
         endif
-     endif
-     !
-     ! Back up the current position
-     !
-     prev_x     = ray_cart_x
-     prev_y     = ray_cart_y
-     prev_z     = ray_cart_z
-     !
-     ! Find new position
-     !
-     if(igrid_type.lt.100) then 
-        !
-        ! We use a regular or AMR grid
-        !
-        if(igrid_coord.lt.100) then
-           !
-           ! We use cartesian coordinates
-           !
-           call amrray_find_next_location_cart(ray_dsend,            &
-                ray_cart_x,ray_cart_y,ray_cart_z,                    &
-                ray_cart_dirx,ray_cart_diry,ray_cart_dirz,           &
-                ray_index,ray_indexnext,ray_ds,arrived,ierror)
-        elseif(igrid_coord.lt.200) then
-           !
-           ! We use spherical coordinates
-           !
-           call amrray_find_next_location_spher(ray_dsend,           &
-                ray_cart_x,ray_cart_y,ray_cart_z,                    &
-                ray_cart_dirx,ray_cart_diry,ray_cart_dirz,           &
-                ray_index,ray_indexnext,ray_ds,arrived,ierror)
+        if(igrid_type.lt.100) then
+           if(igrid_coord.lt.100) then
+              call amrray_find_next_location_cart(dsend_loc,          &
+                   ray_cart_x,ray_cart_y,ray_cart_z,                  &
+                   ray_cart_dirx,ray_cart_diry,ray_cart_dirz,         &
+                   ray_index,ray_indexnext,ray_ds,arrived,ierror)
+           elseif(igrid_coord.lt.200) then
+              call amrray_find_next_location_spher(dsend_loc,         &
+                   ray_cart_x,ray_cart_y,ray_cart_z,                  &
+                   ray_cart_dirx,ray_cart_diry,ray_cart_dirz,         &
+                   ray_index,ray_indexnext,ray_ds,arrived,ierror)
+           else
+              write(stdo,*) 'ERROR: Cylindrical coordinates not yet implemented'
+              stop
+           endif
+           if(amrray_ispherehit.lt.0) then
+              mc_photon_destroyed = .true.
+              arrived             = .true.
+           else
+              mc_photon_destroyed = .false.
+           endif
         else
-           write(stdo,*) 'ERROR: Cylindrical coordinates not yet implemented'
+           write(stdo,*) 'SORRY: Delaunay or Voronoi grids not yet implemented'
            stop
         endif
-        !
-        ! In case stars are treated as spheres, copy this information
-        ! Note that later we will check if the photon may have reached
-        ! its end point (an absorption/scattering event) before reaching
-        ! the sphere or a grid wall. In that case, mc_photon_destroyed
-        ! will be reset to .false., see below.
-        !
-        if(amrray_ispherehit.lt.0) then
-           mc_photon_destroyed = .true.
-           arrived             = .true.    ! To end this segment and return
-        else
-           mc_photon_destroyed = .false.
+        rx        = ray_cart_x;    ry        = ray_cart_y;    rz        = ray_cart_z
+        rdx       = ray_cart_dirx; rdy       = ray_cart_diry; rdz       = ray_cart_dirz
+        ridx      = ray_index;     ridx_next = ray_indexnext; rds       = ray_ds
+        if(.not.amr_tree_present) then
+           ix_prev = amrray_ix_curr; iy_prev = amrray_iy_curr; iz_prev = amrray_iz_curr
+           ix      = amrray_ix_next; iy      = amrray_iy_next; iz      = amrray_iz_next
         endif
-     else
-        write(stdo,*) 'SORRY: Delaunay or Voronoi grids not yet implemented'
-        stop
+        scache%valid = .false.
      endif
      !
-     ! If error, return
+     ! If error, sync state and return
      !
      if(ierror.ne.0) then
+        ray_cart_x    = rx;  ray_cart_y    = ry;  ray_cart_z    = rz
+        ray_cart_dirx = rdx; ray_cart_diry = rdy; ray_cart_dirz = rdz
+        ray_index     = ridx; ray_indexnext = ridx_next; ray_ds = rds
+        if(.not.amr_tree_present) then
+           amrray_ix_curr = ix_prev; amrray_iy_curr = iy_prev; amrray_iz_curr = iz_prev
+        endif
         return
      endif
      !
-     ! Path length
-     ! 
-     ! ######### CHECK: WHY NOT USE ray_ds ??? ########
+     ! Path length & opacities (zero-TLS when use_precomp_alpha is active)
      !
-     ds   = sqrt( (ray_cart_x-prev_x)**2 + (ray_cart_y-prev_y)**2 + (ray_cart_z-prev_z)**2 )
-     !
-     ! Compute the alpha's, dtau
-     !
-     ! NOTE: For non-Cartesian coordinates it can happen that we have not
-     !       yet arrived, but are currently not in a cell either. Hence 
-     !       we need to check if ray_index.ge.1
-     !
-     ! NOTE: Since we are here interested in Monte Carlo in terms of 
-     !       scattering only (treating absorption simply as a loss term),
-     !       we define dtau as only the scattering dtau.
-     !
-     ! NOTE: Since we must be able to use this subroutine also without 
-     !       scattering, e.g. if we use radmc3d mcmono, we add 1d-99 to
-     !       all opacities to make sure that they are non-zero.
-     !
-     if(ray_index.ge.1) then
+     if(ridx.ge.1) then
+        ds = rds
         if(use_precomp_alpha) then
-           alpha_a_tot = mcscat_alpha_as(1,ray_index)
-           alpha_s_tot = mcscat_alpha_as(2,ray_index)
-           dtau        = alpha_s_tot * ds
+           aa_tot = mcscat_alpha_as(1,ridx)
+           as_tot = mcscat_alpha_as(2,ridx)
+           dtau   = as_tot * ds
         else
-           alpha_a_tot = 0.d0
-           alpha_s_tot = 0.d0
+           aa_tot = 0.d0
+           as_tot = 0.d0
            do ispec=1,dust_nr_species
-              alpha_a(ispec) = dustdens(ispec,ray_index) * &
-                               kappa_a(ray_inu,ispec) + 1d-99
-              alpha_s(ispec) = dustdens(ispec,ray_index) * &
-                               kappa_s(ray_inu,ispec) + 1d-99
-              alpha_a_tot    = alpha_a_tot + alpha_a(ispec)
-              alpha_s_tot    = alpha_s_tot + alpha_s(ispec)
+              aa_loc(ispec) = dustdens(ispec,ridx) * mc_kappa_a_t(ispec,rinu) + 1d-99
+              as_loc(ispec) = dustdens(ispec,ridx) * mc_kappa_s_t(ispec,rinu) + 1d-99
+              aa_tot        = aa_tot + aa_loc(ispec)
+              as_tot        = as_tot + as_loc(ispec)
            enddo
-           dtau      = alpha_s_tot * ds
+           dtau = as_tot * ds
         endif
      else
-        if(.not.use_precomp_alpha) then
-           do ispec=1,dust_nr_species
-              alpha_a(ispec) = 0.d0
-              alpha_s(ispec) = 0.d0
-           enddo
-        endif
-        alpha_a_tot = 0.d0
-        alpha_s_tot = 0.d0
-        dtau        = 0.d0
+        ds     = 0.d0
+        aa_tot = 0.d0
+        as_tot = 0.d0
+        dtau   = 0.d0
      endif
      !
      ! Check if we already reached the end point
      !
      if(tau+dtau.ge.taupath) then
-        !
-        ! Yes: reached the end point, i.e. reached new scattering event
-        !
-        ! Check...
-        !
         if(debug_check_all.eq.1) then
-           if(ray_index.lt.1) stop 94001
+           if(ridx.lt.1) stop 94001
         endif
-        !
-        ! Compute dtauabs and dtauscat as well as exp(-dtauabs) and
-        ! (1-exp(-dtauabs))/dtauabs.
-        !
-        dtauscat = taupath-tau
-        dss      = dtauscat / alpha_s_tot
-        dtauabs  = dss * alpha_a_tot
-        xptauabs = exp(-dtauabs)
-        if(dtauabs.gt.1d-6) then
-           xxtauabs = (1.d0-xptauabs)/dtauabs
+        dtauscat = taupath - tau
+        dss      = dtauscat / as_tot
+        dtauabs  = dss * aa_tot
+        if(dtauabs.lt.1d-2) then
+           xxtauabs = 1.d0 - dtauabs*(0.5d0 - dtauabs*((1.d0/6.d0) - dtauabs*((1.d0/24.d0) - &
+                      dtauabs*((1.d0/120.d0) - dtauabs*((1.d0/720.d0) - dtauabs*(1.d0/5040.d0))))))
+           xptauabs = 1.d0 - dtauabs * xxtauabs
         else
-           xxtauabs = 1.d0-0.5d0*dtauabs
+           xptauabs = exp(-dtauabs)
+           xxtauabs = (1.d0-xptauabs)/dtauabs
         endif
-        !
-        ! Compute enerav
-        !
-        enerav  = ener * xxtauabs
-        !
-        ! For the selectscat analysis stuff (normally not important)
-        !
-        if((selectscat_iscat.ge.selectscat_iscat_first).and.(selectscat_iscat.le.selectscat_iscat_last)) then
-        !
-        ! Add photons to scattering source
-        !
-        ! NOTE: In the original RADMC I did not divide by 4*pi yet; only
-        !       in the writing to scatsource.dat I did that. Here I do 
-        !       it immediately.
-        !
-        ! Note: Since we follow only the scattering events, the tau
-        !       and taupath are scattering tau only. So no `albedo'
-        !       is necessary here.
-        !
-        ! Note: Since the energy of the photon package is peeled off 
-        !       continuously by the absorption, we must use the average
-        !       energy over this ray element, enerav.
-        !
-        if((alpha_s_tot.gt.0.d0).and.(allocated(mcscat_scatsrc_iquv))) then
+        enerav = ener * xxtauabs
+        if(in_selectscat) then
+        if(has_scatsrc.and.(as_tot.gt.0.d0)) then
            if(scattering_mode.eq.1) then
-              !
-              ! Isotropic scattering: simply add the source term
-              !
-              scatsrc0 = dtauscat * enerav / ( cellvolume(ray_index) * 12.566371d0 )
-              !$OMP ATOMIC UPDATE
-              mcscat_scatsrc_iquv(ray_inu,ray_index,1,1) =                            &
-                      mcscat_scatsrc_iquv(ray_inu,ray_index,1,1) + scatsrc0
+              scatsrc0 = dtauscat * enerav / ( cellvolume(ridx) * 12.566371d0 )
+              if(mc_nthreads.eq.1) then
+                 mcscat_scatsrc_iquv(1,1,rinu,ridx) = mcscat_scatsrc_iquv(1,1,rinu,ridx) + scatsrc0
+              else
+                 !$OMP ATOMIC UPDATE
+                 mcscat_scatsrc_iquv(1,1,rinu,ridx) = mcscat_scatsrc_iquv(1,1,rinu,ridx) + scatsrc0
+              endif
            elseif((scattering_mode.eq.2).or.(scattering_mode.eq.3)) then
-              !
-              ! 2D scattering mode only for scattering_mode 5
-              !
               if(dust_2daniso) then
                  write(stdo,*) 'ERROR: non-isotropic scattering for 2-D axisymmetric models only for scattering_mode.ge.5'
                  stop
               endif
-              !
-              ! Anisotropic scattering: add only for the given directions
-              !
-              scatsrc0 = dtauscat * enerav / ( cellvolume(ray_index) * 12.566371d0 )
-              if(.not.mcscat_localobserver) then
-                 !
-                 ! For the observer at infinity this is easy. We already
-                 ! have the pre-calculated phase functions.
-                 !
-                 do idir=1,mcscat_nrdirs
-                    dum = 0.d0
-                    do ispec=1,dust_nr_species
-                       dum       = dum + mcscat_phasefunc(idir,ispec) *           &
-                                         alpha_s(ispec) / alpha_s_tot
-                    enddo
-                    scatsrc_add = scatsrc0 * dum
-                    !$OMP ATOMIC UPDATE
-                    mcscat_scatsrc_iquv(ray_inu,ray_index,1,idir) =      &
-                         mcscat_scatsrc_iquv(ray_inu,ray_index,1,idir) + &
-                         scatsrc_add
-                 enddo
-              else
-                 !
-                 ! For now we do not include local observer + anisotropic
-                 ! scattering yet. What needs to be done here is to calculate
-                 ! on-the-fly the direction toward the observer, and then
-                 ! to calculate the phase function from this. 
-                 !
+              if(mcscat_localobserver) then
                  write(stdo,*) 'ABORTING: For now, non-isotropic scattering and '
                  write(stdo,*) '          local observer are not yet compatible.'
                  stop
-                 !
-                 ! Here a preliminary attempt at this. But this is not
-                 ! at all yet tested!! 
-                 !
-                 mcscat_dirs(1,1) = mcscat_localobs_pos(1) - ray_cart_x
-                 mcscat_dirs(2,1) = mcscat_localobs_pos(2) - ray_cart_y
-                 mcscat_dirs(3,1) = mcscat_localobs_pos(3) - ray_cart_z
-                 dummy = 1.d0 / sqrt( mcscat_dirs(1,1)**2 + &
-                         mcscat_dirs(2,1)**2 + mcscat_dirs(3,1)**2 )
-                 mcscat_dirs(1,1) = mcscat_dirs(1,1) * dummy
-                 mcscat_dirs(2,1) = mcscat_dirs(2,1) * dummy
-                 mcscat_dirs(3,1) = mcscat_dirs(3,1) * dummy
-                 costheta = ray_cart_dirx*mcscat_dirs(1,1) +          &
-                            ray_cart_diry*mcscat_dirs(2,1) +          &
-                            ray_cart_dirz*mcscat_dirs(3,1)
-                 do ispec=1,dust_nr_species
-                    g                         = kappa_g(ray_inu,ispec)
-                    mcscat_phasefunc(1,ispec) = henyeygreenstein_phasefunc(g,costheta)
-                 enddo
+              endif
+              scatsrc0 = dtauscat * enerav / ( cellvolume(ridx) * 12.566371d0 * as_tot )
+              do idir=1,mcscat_nrdirs
                  dum = 0.d0
                  do ispec=1,dust_nr_species
-                    dum       = dum + mcscat_phasefunc(1,ispec) *          &
-                                      alpha_s(ispec) / alpha_s_tot
+                    dum = dum + mcscat_phasefunc(idir,ispec) * as_loc(ispec)
                  enddo
                  scatsrc_add = scatsrc0 * dum
-                 !$OMP ATOMIC UPDATE
-                 mcscat_scatsrc_iquv(ray_inu,ray_index,1,1) =      &
-                      mcscat_scatsrc_iquv(ray_inu,ray_index,1,1) + &
-                      scatsrc_add
-              endif
+                 if(mc_nthreads.eq.1) then
+                    mcscat_scatsrc_iquv(1,idir,rinu,ridx) = mcscat_scatsrc_iquv(1,idir,rinu,ridx) + scatsrc_add
+                 else
+                    !$OMP ATOMIC UPDATE
+                    mcscat_scatsrc_iquv(1,idir,rinu,ridx) = mcscat_scatsrc_iquv(1,idir,rinu,ridx) + scatsrc_add
+                 endif
+              enddo
            elseif(scattering_mode.eq.4) then
-              !
-              ! 2D scattering mode only for scattering_mode 5
-              !
               if(dust_2daniso) then
                  write(stdo,*) 'ERROR: non-isotropic scattering for 2-D axisymmetric models only for scattering_mode.ge.5'
                  stop
               endif
-              !
-              ! Polarized scattering, but only for the scattering 
-              ! source function (we assume that the current photon is
-              ! unpolarized)
-              !
               if(mcscat_localobserver) then
                  write(stdo,*) 'ERROR: Polarized scattering and local-observer are incompatible.'
                  stop
               endif
-              !
-              ! Calculate the distance travelled to the final point
-              !
-              dss = dtauscat / alpha_s_tot
-              !
-              ! Make the "phot" array for use with the polarization
-              ! module. We choose an arbitrary S-vector, because the
-              ! incoming light is assumed to be unpolarized.
-              !
-              photpkg%E    = enerav
-              photpkg%Q    = 0.d0
-              photpkg%U    = 0.d0
-              photpkg%V    = 0.d0
-              photpkg%n(1) = ray_cart_dirx
-              photpkg%n(2) = ray_cart_diry
-              photpkg%n(3) = ray_cart_dirz
-              call polarization_make_s_vector(photpkg%n,photpkg%s)   ! arb S-vector
-              !
-              ! Now add the scattering contribution of each of
-              ! the dust species. Note that we do not
-              ! need to divide by 4*pi here because we use 
-              ! Z instead of kappa_scat.
-              !
-              do ispec=1,dust_nr_species
-                 call polarization_randomorient_scatsource(photpkg, &
-                      mcscat_dirs(:,1),mcscat_svec(:,1),            &
-                      scat_munr,scat_mui_grid(:),                   &
-                      zmatrix(:,ray_inu,1,ispec),                   &
-                      zmatrix(:,ray_inu,2,ispec),                   &
-                      zmatrix(:,ray_inu,3,ispec),                   &
-                      zmatrix(:,ray_inu,4,ispec),                   &
-                      zmatrix(:,ray_inu,5,ispec),                   &
-                      zmatrix(:,ray_inu,6,ispec),                   &
-                      src4)
-                 scatsrc_add = dustdens(ispec,ray_index) * dss / cellvolume(ray_index)
-                 do istokes=1,4
-                    !$OMP ATOMIC UPDATE
-                    mcscat_scatsrc_iquv(ray_inu,ray_index,istokes,1) =      &
-                         mcscat_scatsrc_iquv(ray_inu,ray_index,istokes,1) + &
-                         src4(istokes) * scatsrc_add
-                 enddo
-              enddo
-              !
+              call mcscat_accum_mode4(rinu,ridx,rdx,rdy,rdz,dss,enerav)
            elseif(scattering_mode.eq.5) then
-              !
-              ! Polarized scattering with full polarized Monte Carlo
-              ! photon package
-              !
               if(mcscat_localobserver) then
                  write(stdo,*) 'ERROR: Polarized scattering and local-observer are incompatible.'
                  stop
               endif
-              !
-              ! Calculate the distance travelled to the final point
-              !
-              dss = dtauscat / alpha_s_tot
-              !
-              ! Since we will need the average energy over this
-              ! bit of path, instead of the inital one, we backup
-              ! the initial values of E,Q,U,V and replace them
-              ! with the average values
-              !
-              Ebk = photpkg%E
-              Qbk = photpkg%Q
-              Ubk = photpkg%U
-              Vbk = photpkg%V
-              photpkg%E = photpkg%E * xxtauabs
-              photpkg%Q = photpkg%Q * xxtauabs
-              photpkg%U = photpkg%U * xxtauabs
-              photpkg%V = photpkg%V * xxtauabs              
-              !
-              ! If 2-D axisymmetric anisotropic scattering mode,
-              ! then we must rotate the photpkg%n and photpkg%s
-              ! vectors appropriately
-              !
-              if(dust_2daniso) then
-                 !
-                 ! Safety check. Note: the last phi point is
-                 ! 360 degrees == first one. This makes it easier
-                 ! lateron to interpolate, even though it costs
-                 ! a tiny bit more memory and is a tiny bit slower.
-                 !
-                 if(mcscat_nrdirs.ne.dust_2daniso_nphi+1) stop 2067
-                 !
-                 ! Backup original direction and s-vector
-                 !
-                 nvec_orig(:) = photpkg%n(:)
-                 svec_orig(:) = photpkg%s(:)
-                 !
-                 ! Rotate n and s vector such that the event lies
-                 ! in the x-z-plane (positive x)
-                 !
-                 levent      = sqrt(ray_cart_x**2+ray_cart_y**2)
-                 if(levent.gt.0.d0) then
-                    cosphievent  = ray_cart_x/levent
-                    sinphievent  = ray_cart_y/levent
-                    xbk          = photpkg%n(1)
-                    ybk          = photpkg%n(2)
-                    photpkg%n(1) =  cosphievent * xbk + sinphievent * ybk
-                    photpkg%n(2) = -sinphievent * xbk + cosphievent * ybk
-                    xbk          = photpkg%s(1)
-                    ybk          = photpkg%s(2)
-                    photpkg%s(1) =  cosphievent * xbk + sinphievent * ybk
-                    photpkg%s(2) = -sinphievent * xbk + cosphievent * ybk
-                 endif
-                 !
-                 ! Pre-compute the cos and sin of the small incremental
-                 ! rotations
-                 !
-                 deltaphi = twopi / dust_2daniso_nphi
-                 cosdphi  = cos(deltaphi)
-                 sindphi  = sin(deltaphi)
-              endif
-              !
-              ! Now add the scattering contribution of each of
-              ! the dust species. Note that we do not
-              ! need to divide by 4*pi here because we use 
-              ! Z instead of kappa_scat.
-              !
-              ! Loop over all viewing directions (important
-              ! for multi-vantage-point images = movies, and
-              ! for 2-D full-phase scattering).
-              !
-              do idirs=1,mcscat_nrdirs
-                 do ispec=1,dust_nr_species
-                    call polarization_randomorient_scatsource(photpkg, &
-                         mcscat_dirs(:,idirs),mcscat_svec(:,idirs),    &
-                         scat_munr,scat_mui_grid(:),                   &
-                         zmatrix(:,ray_inu,1,ispec),                   &
-                         zmatrix(:,ray_inu,2,ispec),                   &
-                         zmatrix(:,ray_inu,3,ispec),                   &
-                         zmatrix(:,ray_inu,4,ispec),                   &
-                         zmatrix(:,ray_inu,5,ispec),                   &
-                         zmatrix(:,ray_inu,6,ispec),                   &
-                         src4)
-                    scatsrc_add = dustdens(ispec,ray_index) * dss / cellvolume(ray_index)
-                    do istokes=1,4
-                       !$OMP ATOMIC UPDATE
-                       mcscat_scatsrc_iquv(ray_inu,ray_index,istokes,idirs) =      &
-                            mcscat_scatsrc_iquv(ray_inu,ray_index,istokes,idirs) + &
-                            src4(istokes) * scatsrc_add
-                    enddo
-                 enddo
-                 !
-                 ! If 2-D axisymmetric anisotropic scattering mode,
-                 ! then we must rotate the photpkg%n and photpkg%s
-                 ! vectors appropriately
-                 !
-                 if(dust_2daniso) then
-                    xbk = photpkg%n(1)
-                    ybk = photpkg%n(2)
-                    photpkg%n(1) =  cosdphi * xbk - sindphi * ybk
-                    photpkg%n(2) =  sindphi * xbk + cosdphi * ybk
-                    xbk = photpkg%s(1)
-                    ybk = photpkg%s(2)
-                    photpkg%s(1) =  cosdphi * xbk - sindphi * ybk
-                    photpkg%s(2) =  sindphi * xbk + cosdphi * ybk
-                 endif
-                 !
-              enddo
-              !
-              ! Restore the original values
-              !
-              photpkg%E = Ebk
-              photpkg%Q = Qbk
-              photpkg%U = Ubk
-              photpkg%V = Vbk
-              if(dust_2daniso) then
-                 !
-                 ! Restore original direction and s-vector
-                 !
-                 photpkg%n(:) = nvec_orig(:)
-                 photpkg%s(:) = svec_orig(:)
-                 !
-              endif
+              call mcscat_accum_mode5(rinu,ridx,rx,ry,dss,xxtauabs,photpkg)
            endif
         endif
         !
@@ -7426,399 +7366,143 @@ subroutine walk_cells_scat(params,taupath,ener,inu,arrived,ispecc,ierror)
         !       non-zero scattering opacity, we can compute the mean
         !       intensity via the scattering. 
         !
-        if(allocated(mcscat_meanint)) then
-           ! BUGFIX 14.02.2012: Should use the scat-independent way
-           !!!! scatsrc0 = dtauscat * enerav / ( cellvolume(ray_index) * 12.566371d0 )
-           !!!! mcscat_meanint(ray_inu,ray_index) =                            &
-           !!!!      mcscat_meanint(ray_inu,ray_index) + scatsrc0 / alpha_s_tot
-           ! BUGFIX 03.05.2014 (thanks Seokho Lee for pointing this out)
-           !        It seems BUGFIX 14.02.2012 was not a bugfix but a 
-           !        buginjection... ds is the distance to the next cellwall
-           !        whereas here we must use the distance to the next 
-           !        scattering event.
-           !        However, for now let's add also some checks
-           !!!! mnint = ds * enerav / ( cellvolume(ray_index) * 12.566371d0 )
-           !
-           if(alpha_s_tot.eq.0.d0) stop 487    ! Trivial test (can be removed)
-           if(dtauscat.lt.0.d0) stop 488       ! Trivial test (can be removed)
+        if(has_meanint) then
+           if(as_tot.eq.0.d0) stop 487
+           if(dtauscat.lt.0.d0) stop 488
            if(use_precomp_alpha) then
               mnint = dss * enerav
            else
-              dss   = dtauscat / alpha_s_tot
-              mnint = dss * enerav / ( cellvolume(ray_index) * 12.566371d0 )
+              dss   = dtauscat / as_tot
+              mnint = dss * enerav / (cellvolume(ridx) * 12.566371d0)
            endif
            if(use_meanint_thr) then
-              mcscat_meanint_thr(ray_index,id) = mcscat_meanint_thr(ray_index,id) + mnint
+              mcscat_meanint_thr(ridx,tid) = mcscat_meanint_thr(ridx,tid) + mnint
            else
               !$OMP ATOMIC UPDATE
-              mcscat_meanint(ray_inu,ray_index) =                            &
-                   mcscat_meanint(ray_inu,ray_index) + mnint
+              mcscat_meanint(rinu,ridx) = mcscat_meanint(rinu,ridx) + mnint
            endif
         endif
         endif ! This endif is for the selectscat analysis stuff (normally not important)
         !
-        ! Compute the location of this point
+        ! Compute event location and sync back to threadprivate globals
         !
-        fr     = (taupath-tau)/dtau
-        ray_cart_x = prev_x + fr * ( ray_cart_x - prev_x )
-        ray_cart_y = prev_y + fr * ( ray_cart_y - prev_y )
-        ray_cart_z = prev_z + fr * ( ray_cart_z - prev_z )
+        fr            = (taupath - tau) / dtau
+        ray_cart_x    = prev_x + fr * (rx - prev_x)
+        ray_cart_y    = prev_y + fr * (ry - prev_y)
+        ray_cart_z    = prev_z + fr * (rz - prev_z)
+        ray_cart_dirx = rdx
+        ray_cart_diry = rdy
+        ray_cart_dirz = rdz
+        ray_index     = ridx
+        ray_indexnext = ridx_next
+        ray_ds        = rds
+        if(.not.amr_tree_present) then
+           amrray_ix_curr = ix_prev
+           amrray_iy_curr = iy_prev
+           amrray_iz_curr = iz_prev
+        endif
         !
-        ! For anisotropic scattering we need to know off which dust species
-        ! the photon has scattered. Determine this here, and call it ispecc.
+        ! For anisotropic scattering select off which dust species the photon scattered
         !
         if(scattering_mode.gt.1) then
-           alphacum(1) = 0.d0
+           alphacum_loc(1) = 0.d0
            if(use_precomp_alpha) then
               do ispec=1,dust_nr_species
-                 alphacum(ispec+1) = alphacum(ispec) + (dustdens(ispec,ray_index) * kappa_s(ray_inu,ispec) + 1d-99)
+                 alphacum_loc(ispec+1) = alphacum_loc(ispec) + (dustdens(ispec,ridx) * mc_kappa_s_t(ispec,rinu) + 1d-99)
               enddo
            else
               do ispec=1,dust_nr_species
-                 alphacum(ispec+1) = alphacum(ispec) + alpha_s(ispec)
+                 alphacum_loc(ispec+1) = alphacum_loc(ispec) + as_loc(ispec)
               enddo
            endif
-           if(alphacum(dust_nr_species+1).le.0.d0) stop 2244
+           if(alphacum_loc(dust_nr_species+1).le.0.d0) stop 2244
            do ispec=1,dust_nr_species
-              alphacum(ispec) = alphacum(ispec) / alphacum(dust_nr_species+1)
+              alphacum_loc(ispec) = alphacum_loc(ispec) / alphacum_loc(dust_nr_species+1)
            enddo
-           alphacum(dust_nr_species+1) = 1.d0
+           alphacum_loc(dust_nr_species+1) = 1.d0
            rn = ran2(iseed)
-           call hunt(alphacum,dust_nr_species+1,rn,ispecc)
+           call hunt(alphacum_loc,dust_nr_species+1,rn,ispecc)
            if((ispecc.lt.1).or.(ispecc.gt.dust_nr_species)) stop 7266
         else
-           rn = ran2(iseed)   ! NOTE: This is not necessary, but is just
-                              !       there to pass the selftest. 
-                              !       See notes 15.11.09 in Radmc_3D_LOG.txt
-           ispecc=0    ! Force error (with array bound check) if accidently used
+           rn     = ran2(iseed)
+           ispecc = 0
         endif
-        !
-        ! Compute the new ener
-        !  
-        ener    = ener * xptauabs
-        !
-        ! Update the photon package for the polarization
-        !
+        ener = ener * xptauabs
         if(scattering_mode.ge.5) then
            photpkg%E = photpkg%E * xptauabs
            photpkg%Q = photpkg%Q * xptauabs
            photpkg%U = photpkg%U * xptauabs
            photpkg%V = photpkg%V * xptauabs
         endif
-        !
-        ! Check if we drop below the "throw photon away" limit
-        !
-        ! **** NOTE: I should also set mc_photon_destroyed = .true. ****
-        ! ****       but it does not matter right now.              ****
-        !
-        if(ener.le.mc_scat_energy_rellimit*energy) then
+        if(ener.le.ener_limit) then
            arrived = .true.
         else
            arrived = .false.
         endif
-        !
-        ! Done with this segment of the random walk, so return and 
-        ! handle the scattering or absorption event
-        !
-        ok=.false.
+        ok = .false.
         return
-        !
      endif
      !
-     ! Endpoint of this segment.
+     ! Full cell crossing
      !
-     if(ray_index.ge.1) then
-        !
-        ! We are in a cell. 
-        !
-        ! Compute dtauabs and dtauscat as well as exp(-dtauabs) and
-        ! (1-exp(-dtauabs))/dtauabs.
-        !
-        ! MAJOR BUGFIX 18.01.10:
-        !
+     if(ridx.ge.1) then
         dtauscat = dtau
         if(use_precomp_alpha) then
-           dtauabs = alpha_a_tot * ds
+           dtauabs = aa_tot * ds
         else
-           dtauabs = dtauscat * alpha_a_tot / alpha_s_tot
+           dtauabs = dtauscat * aa_tot / as_tot
         endif
-        xptauabs = exp(-dtauabs)
-        if(dtauabs.gt.1d-6) then
+        if(dtauabs.lt.1d-2) then
+           xxtauabs = 1.d0 - dtauabs*(0.5d0 - dtauabs*((1.d0/6.d0) - dtauabs*((1.d0/24.d0) - &
+                      dtauabs*((1.d0/120.d0) - dtauabs*((1.d0/720.d0) - dtauabs*(1.d0/5040.d0))))))
+           xptauabs = 1.d0 - dtauabs * xxtauabs
+        else
+           xptauabs = exp(-dtauabs)
            xxtauabs = (1.d0-xptauabs)/dtauabs
-        else
-           xxtauabs = 1.d0-0.5d0*dtauabs
         endif
-        !
-        ! Compute enerav
-        !
-        enerav  = ener * xxtauabs
-        !
-        ! For the selectscat analysis stuff (normally not important)
-        !
-        if((selectscat_iscat.ge.selectscat_iscat_first).and.(selectscat_iscat.le.selectscat_iscat_last)) then
-        !
-        ! Add photons to scattering source
-        !
-        ! NOTE: In the original RADMC I did not divide by 4*pi yet; only
-        !       in the writing to scatsource.dat I did that. Here I do 
-        !       it immediately.
-        !
-        ! Note: Since we follow only the scattering events, the tau
-        !       and taupath are scattering tau only. So no `albedo'
-        !       is necessary here.
-        !
-        ! Note: Since the energy of the photon package is peeled off 
-        !       continuously by the absorption, we must use the average
-        !       energy over this ray element, enerav.
-        !
-        if((alpha_s_tot.gt.0.d0).and.(allocated(mcscat_scatsrc_iquv))) then
+        enerav = ener * xxtauabs
+        if(in_selectscat) then
+        if(has_scatsrc.and.(as_tot.gt.0.d0)) then
            if(scattering_mode.eq.1) then
-              !
-              ! Isotropic scattering: simply add the source term
-              !
-              scatsrc0 = dtau * enerav / ( cellvolume(ray_index) * 12.566371d0 )
-              !$OMP ATOMIC UPDATE
-              mcscat_scatsrc_iquv(ray_inu,ray_index,1,1) =                            &
-                      mcscat_scatsrc_iquv(ray_inu,ray_index,1,1) + scatsrc0
-           elseif((scattering_mode.eq.2).or.(scattering_mode.eq.3)) then
-              !
-              ! Anisotropic scattering: add only for the given directions
-              !
-              scatsrc0 = dtau * enerav / ( cellvolume(ray_index) * 12.566371d0 )
-              if(.not.mcscat_localobserver) then
-                 !
-                 ! For the observer at infinity this is easy. We already
-                 ! have the pre-calculated phase functions.
-                 !
-                 do idir=1,mcscat_nrdirs
-                    dum = 0.d0
-                    do ispec=1,dust_nr_species
-                       dum       = dum + mcscat_phasefunc(idir,ispec) *           &
-                                         alpha_s(ispec) / alpha_s_tot
-                    enddo
-                    scatsrc_add = scatsrc0 * dum
-                    !$OMP ATOMIC UPDATE
-                    mcscat_scatsrc_iquv(ray_inu,ray_index,1,idir) =      &
-                         mcscat_scatsrc_iquv(ray_inu,ray_index,1,idir) + &
-                         scatsrc_add
-                 enddo
+              scatsrc0 = dtau * enerav / ( cellvolume(ridx) * 12.566371d0 )
+              if(mc_nthreads.eq.1) then
+                 mcscat_scatsrc_iquv(1,1,rinu,ridx) = mcscat_scatsrc_iquv(1,1,rinu,ridx) + scatsrc0
               else
-                 !
-                 ! For now we do not include local observer + anisotropic
-                 ! scattering yet. What needs to be done here is to calculate
-                 ! on-the-fly the direction toward the observer, and then
-                 ! to calculate the phase function from this. 
-                 !
+                 !$OMP ATOMIC UPDATE
+                 mcscat_scatsrc_iquv(1,1,rinu,ridx) = mcscat_scatsrc_iquv(1,1,rinu,ridx) + scatsrc0
+              endif
+           elseif((scattering_mode.eq.2).or.(scattering_mode.eq.3)) then
+              if(mcscat_localobserver) then
                  write(stdo,*) 'ABORTING: For now, non-isotropic scattering and '
                  write(stdo,*) '          local observer are not yet compatible.'
                  stop
-                 !
-                 ! Here a preliminary attempt at this. But this is not
-                 ! at all yet tested!! 
-                 !
-                 mcscat_dirs(1,1) = mcscat_localobs_pos(1) - ray_cart_x
-                 mcscat_dirs(2,1) = mcscat_localobs_pos(2) - ray_cart_y
-                 mcscat_dirs(3,1) = mcscat_localobs_pos(3) - ray_cart_z
-                 dummy = 1.d0 / sqrt( mcscat_dirs(1,1)**2 + &
-                         mcscat_dirs(2,1)**2 + mcscat_dirs(3,1)**2 )
-                 mcscat_dirs(1,1) = mcscat_dirs(1,1) * dummy
-                 mcscat_dirs(2,1) = mcscat_dirs(2,1) * dummy
-                 mcscat_dirs(3,1) = mcscat_dirs(3,1) * dummy
-                 costheta = ray_cart_dirx*mcscat_dirs(1,1) +          &
-                            ray_cart_diry*mcscat_dirs(2,1) +          &
-                            ray_cart_dirz*mcscat_dirs(3,1)
-                 do ispec=1,dust_nr_species
-                    g                         = kappa_g(ray_inu,ispec)
-                    mcscat_phasefunc(1,ispec) = henyeygreenstein_phasefunc(g,costheta)
-                 enddo
+              endif
+              scatsrc0 = dtau * enerav / ( cellvolume(ridx) * 12.566371d0 * as_tot )
+              do idir=1,mcscat_nrdirs
                  dum = 0.d0
                  do ispec=1,dust_nr_species
-                    dum       = dum + mcscat_phasefunc(1,ispec) *          &
-                                      alpha_s(ispec) / alpha_s_tot
+                    dum = dum + mcscat_phasefunc(idir,ispec) * as_loc(ispec)
                  enddo
                  scatsrc_add = scatsrc0 * dum
-                 !$OMP ATOMIC UPDATE
-                 mcscat_scatsrc_iquv(ray_inu,ray_index,1,1) =      &
-                      mcscat_scatsrc_iquv(ray_inu,ray_index,1,1) + &
-                      scatsrc_add
-              endif
-           elseif(scattering_mode.eq.4) then
-              !
-              ! Polarized scattering, but only for the scattering 
-              ! source function (we assume that the current photon is
-              ! unpolarized)
-              !
-              if(mcscat_localobserver) then
-                 write(stdo,*) 'ERROR: Polarized scattering and local-observer are incompatible.'
-                 stop
-              endif
-              !
-              ! Make the "phot" array for use with the polarization
-              ! module. We choose an arbitrary S-vector, because the
-              ! incoming light is assumed to be unpolarized.
-              !
-              photpkg%E    = enerav
-              photpkg%Q    = 0.d0
-              photpkg%U    = 0.d0
-              photpkg%V    = 0.d0
-              photpkg%n(1) = ray_cart_dirx
-              photpkg%n(2) = ray_cart_diry
-              photpkg%n(3) = ray_cart_dirz
-              call polarization_make_s_vector(photpkg%n,photpkg%s)   ! arb S-vector
-              !
-              ! Now add the scattering contribution of each of
-              ! the dust species. Note that we do not
-              ! need to divide by 4*pi here because we use 
-              ! Z instead of kappa_scat.
-              !
-              do ispec=1,dust_nr_species
-                 call polarization_randomorient_scatsource(photpkg, &
-                      mcscat_dirs(:,1),mcscat_svec(:,1),            &
-                      scat_munr,scat_mui_grid(:),                   &
-                      zmatrix(:,ray_inu,1,ispec),                   &
-                      zmatrix(:,ray_inu,2,ispec),                   &
-                      zmatrix(:,ray_inu,3,ispec),                   &
-                      zmatrix(:,ray_inu,4,ispec),                   &
-                      zmatrix(:,ray_inu,5,ispec),                   &
-                      zmatrix(:,ray_inu,6,ispec),                   &
-                      src4)
-                 scatsrc_add = dustdens(ispec,ray_index) * ds / cellvolume(ray_index)
-                 do istokes=1,4
+                 if(mc_nthreads.eq.1) then
+                    mcscat_scatsrc_iquv(1,idir,rinu,ridx) = mcscat_scatsrc_iquv(1,idir,rinu,ridx) + scatsrc_add
+                 else
                     !$OMP ATOMIC UPDATE
-                    mcscat_scatsrc_iquv(ray_inu,ray_index,istokes,1) =      &
-                         mcscat_scatsrc_iquv(ray_inu,ray_index,istokes,1) + &
-                         src4(istokes) * scatsrc_add
-                 enddo
+                    mcscat_scatsrc_iquv(1,idir,rinu,ridx) = mcscat_scatsrc_iquv(1,idir,rinu,ridx) + scatsrc_add
+                 endif
               enddo
-              !
-           elseif(scattering_mode.eq.5) then
-              !
-              ! Polarized scattering with full polarized Monte Carlo
-              ! photon package
-              !
+           elseif(scattering_mode.eq.4) then
               if(mcscat_localobserver) then
                  write(stdo,*) 'ERROR: Polarized scattering and local-observer are incompatible.'
                  stop
               endif
-              !
-              ! Since we will need the average energy over this
-              ! bit of path, instead of the inital one, we backup
-              ! the initial values of E,Q,U,V and replace them
-              ! with the average values
-              !
-              Ebk = photpkg%E
-              Qbk = photpkg%Q
-              Ubk = photpkg%U
-              Vbk = photpkg%V
-              photpkg%E = photpkg%E * xxtauabs
-              photpkg%Q = photpkg%Q * xxtauabs
-              photpkg%U = photpkg%U * xxtauabs
-              photpkg%V = photpkg%V * xxtauabs              
-              !
-              ! If 2-D axisymmetric anisotropic scattering mode,
-              ! then we must rotate the photpkg%n and photpkg%s
-              ! vectors appropriately
-              !
-              if(dust_2daniso) then
-                 !
-                 ! Safety check. Note: the last phi point is
-                 ! 360 degrees == first one. This makes it easier
-                 ! lateron to interpolate, even though it costs
-                 ! a tiny bit more memory and is a tiny bit slower.
-                 !
-                 if(mcscat_nrdirs.ne.dust_2daniso_nphi+1) stop 2067
-                 !
-                 ! Backup original direction and s-vector
-                 !
-                 nvec_orig(:) = photpkg%n(:)
-                 svec_orig(:) = photpkg%s(:)
-                 !
-                 ! Rotate n and s vector such that the event lies
-                 ! in the x-z-plane (positive x)
-                 !
-                 levent      = sqrt(ray_cart_x**2+ray_cart_y**2)
-                 if(levent.gt.0.d0) then
-                    cosphievent  = ray_cart_x/levent
-                    sinphievent  = ray_cart_y/levent
-                    xbk          = photpkg%n(1)
-                    ybk          = photpkg%n(2)
-                    photpkg%n(1) =  cosphievent * xbk + sinphievent * ybk
-                    photpkg%n(2) = -sinphievent * xbk + cosphievent * ybk
-                    xbk          = photpkg%s(1)
-                    ybk          = photpkg%s(2)
-                    photpkg%s(1) =  cosphievent * xbk + sinphievent * ybk
-                    photpkg%s(2) = -sinphievent * xbk + cosphievent * ybk
-                 endif
-                 !
-                 ! Pre-compute the cos and sin of the small incremental
-                 ! rotations
-                 !
-                 deltaphi = twopi / dust_2daniso_nphi
-                 cosdphi  = cos(deltaphi)
-                 sindphi  = sin(deltaphi)
+              call mcscat_accum_mode4(rinu,ridx,rdx,rdy,rdz,ds,enerav)
+           elseif(scattering_mode.eq.5) then
+              if(mcscat_localobserver) then
+                 write(stdo,*) 'ERROR: Polarized scattering and local-observer are incompatible.'
+                 stop
               endif
-              !
-              ! Now add the scattering contribution of each of
-              ! the dust species. Note that since src4 is proportional
-              ! to Z11*enerav, no division by 4*pi is necessary, since
-              ! <Z11> = kappa_scat/(4*pi).
-              !
-              ! Loop over all viewing directions (important
-              ! for multi-vantage-point images = movies, and
-              ! for 2-D full-phase scattering).
-              !
-              do idirs=1,mcscat_nrdirs
-                 do ispec=1,dust_nr_species
-                    call polarization_randomorient_scatsource(photpkg, &
-                         mcscat_dirs(:,idirs),mcscat_svec(:,idirs),    &
-                         scat_munr,scat_mui_grid(:),                   &
-                         zmatrix(:,ray_inu,1,ispec),                   &
-                         zmatrix(:,ray_inu,2,ispec),                   &
-                         zmatrix(:,ray_inu,3,ispec),                   &
-                         zmatrix(:,ray_inu,4,ispec),                   &
-                         zmatrix(:,ray_inu,5,ispec),                   &
-                         zmatrix(:,ray_inu,6,ispec),                   &
-                         src4)
-                    scatsrc_add = dustdens(ispec,ray_index) * ds / cellvolume(ray_index)
-                    do istokes=1,4
-                       !$OMP ATOMIC UPDATE
-                       mcscat_scatsrc_iquv(ray_inu,ray_index,istokes,idirs) =      &
-                            mcscat_scatsrc_iquv(ray_inu,ray_index,istokes,idirs) + &
-                            src4(istokes) * scatsrc_add
-                    enddo
-                 enddo
-                 !
-                 ! If 2-D axisymmetric anisotropic scattering mode,
-                 ! then we must rotate the photpkg%n and photpkg%s
-                 ! vectors appropriately
-                 !
-                 if(dust_2daniso) then
-                    xbk = photpkg%n(1)
-                    ybk = photpkg%n(2)
-                    photpkg%n(1) =  cosdphi * xbk - sindphi * ybk
-                    photpkg%n(2) =  sindphi * xbk + cosdphi * ybk
-                    xbk = photpkg%s(1)
-                    ybk = photpkg%s(2)
-                    photpkg%s(1) =  cosdphi * xbk - sindphi * ybk
-                    photpkg%s(2) =  sindphi * xbk + cosdphi * ybk
-                 endif
-                 !
-              enddo
-              !
-              ! Restore the original values
-              !
-              photpkg%E = Ebk
-              photpkg%Q = Qbk
-              photpkg%U = Ubk
-              photpkg%V = Vbk
-              if(dust_2daniso) then
-                 !
-                 ! Restore original direction and s-vector
-                 !
-                 photpkg%n(:) = nvec_orig(:)
-                 photpkg%s(:) = svec_orig(:)
-                 !
-              endif
+              call mcscat_accum_mode5(rinu,ridx,rx,ry,ds,xxtauabs,photpkg)
            endif
         endif
         !
@@ -7828,95 +7512,54 @@ subroutine walk_cells_scat(params,taupath,ener,inu,arrived,ispecc,ierror)
         !       continuously by the absorption, we must use the average
         !       energy over this ray element, enerav.
         !
-        if(allocated(mcscat_meanint)) then
+        if(has_meanint) then
            if(use_precomp_alpha) then
               mnint = ds * enerav
            else
-              mnint = ds * enerav / ( cellvolume(ray_index) * 12.566371d0 )
+              mnint = ds * enerav / (cellvolume(ridx) * 12.566371d0)
            endif
            if(use_meanint_thr) then
-              mcscat_meanint_thr(ray_index,id) = mcscat_meanint_thr(ray_index,id) + mnint
+              mcscat_meanint_thr(ridx,tid) = mcscat_meanint_thr(ridx,tid) + mnint
            else
               !$OMP ATOMIC UPDATE
-              mcscat_meanint(ray_inu,ray_index) =                            &
-                   mcscat_meanint(ray_inu,ray_index) + mnint
+              mcscat_meanint(rinu,ridx) = mcscat_meanint(rinu,ridx) + mnint
            endif
         endif
         endif ! This endif is for the selectscat analysis stuff (normally not important)
-        !
-        ! Compute the new ener and the new tauabs
-        !  
         ener = ener * xptauabs
-        !
-        ! Update the photon package for the polarization
-        !
         if(scattering_mode.ge.5) then
            photpkg%E = photpkg%E * xptauabs
            photpkg%Q = photpkg%Q * xptauabs
            photpkg%U = photpkg%U * xptauabs
            photpkg%V = photpkg%V * xptauabs
         endif
-        !
-        ! Check if we drop below the "throw photon away" limit
-        !
-        ! **** NOTE: I should also set mc_photon_destroyed = .true. ****
-        ! ****       but it does not matter right now.              ****
-        !
-        if(ener.le.mc_scat_energy_rellimit*energy) then
+        if(ener.le.ener_limit) then
            arrived = .true.
         endif
-        !
      endif
      !
-     ! Increase the tau
+     ! Increase tau and advance cell index
      !
-     tau = tau + dtau
-     !
-     ! Now make next cell the current cell
-     !
-     ray_index = ray_indexnext
-     !
-     ! Do the same for the pointers.
-     ! This is grid type dependent.
-     !
-     if(igrid_type.lt.100) then
-        !
-        ! AMR type grid
-        !
-        if(ray_index.gt.0) then
-           !
-           ! We are in a cell
-           !
-           if(amr_tree_present) then
-              amrray_cell => amr_index_to_leaf(ray_index)%link
-           else
-              amrray_ix_curr = amrray_ix_next
-              amrray_iy_curr = amrray_iy_next
-              amrray_iz_curr = amrray_iz_next
-           endif
+     tau  = tau + dtau
+     ridx = ridx_next
+     if(amr_tree_present) then
+        if(ridx.gt.0) then
+           amrray_cell => amr_index_to_leaf(ridx)%link
         else
            nullify(amrray_cell)
-           amrray_ix_curr = -1
-           amrray_iy_curr = -1
-           amrray_iz_curr = -1
         endif
-     else
-        write(stdo,*) 'ERROR: This grid type not yet implemented'
-        stop
      endif
      !
-     ! Now, if this new/next segment goes off to infinity, then
-     ! we are done.
+     ! If escaped to infinity, sync globals and return
      !
      if(arrived) then
-        !
-        ! We escaped to infinity. 
-        !
-        ok=.false.
-        !
-        ! OpenMP Parallellization: Lock is already released.
-        ! BUGFIX 23.02.2017
-        !
+        ray_cart_x    = rx;  ray_cart_y    = ry;  ray_cart_z    = rz
+        ray_cart_dirx = rdx; ray_cart_diry = rdy; ray_cart_dirz = rdz
+        ray_index     = ridx; ray_indexnext = ridx_next; ray_ds = rds
+        if(.not.amr_tree_present) then
+           amrray_ix_curr = ix; amrray_iy_curr = iy; amrray_iz_curr = iz
+        endif
+        ok = .false.
         return
      endif
      !
@@ -8102,9 +7745,9 @@ subroutine walk_cells_optical_depth(params,lenpath,inu,tau)
         alpha_s_tot = 0.d0
         do ispec=1,dust_nr_species
            alpha_a(ispec) = dustdens(ispec,ray_index) * &
-                            kappa_a(ray_inu,ispec) + 1d-99
+                            mc_kappa_a_t(ispec,ray_inu) + 1d-99
            alpha_s(ispec) = dustdens(ispec,ray_index) * &
-                            kappa_s(ray_inu,ispec) + 1d-99
+                            mc_kappa_s_t(ispec,ray_inu) + 1d-99
            alpha_a_tot    = alpha_a_tot + alpha_a(ispec)
            alpha_s_tot    = alpha_s_tot + alpha_s(ispec)
         enddo
@@ -8230,12 +7873,13 @@ subroutine do_absorption_event(params,iqactive,ierror)
   type(mc_params) :: params
   integer :: iqactive,ierror
   !
-  integer :: ispec
+  integer :: ispec,lidx
   doubleprecision :: cumen,tempav,rn,fracquant,alpha_a_nu
   doubleprecision :: dum,dum1,dum2,rhodusttot,entotal
   logical :: calctemp,cell_locked
   !
   cell_locked = .false.
+  lidx = 1
   !
   if(freq_dnu(1).eq.0.d0) stop 32222
   !
@@ -8266,7 +7910,7 @@ subroutine do_absorption_event(params,iqactive,ierror)
         alpha_a_nu = 0.d0
         do ispec=1,dust_nr_species
            mc_enerpart(ispec) = dustdens(ispec,ray_index) *                &
-                                kappa_a(ray_inu,ispec) 
+                                mc_kappa_a_t(ispec,ray_inu) 
            alpha_a_nu         = alpha_a_nu + mc_enerpart(ispec)
         enddo
         do ispec=1,dust_nr_species
@@ -8341,6 +7985,12 @@ subroutine do_absorption_event(params,iqactive,ierror)
      if(abs(dum/energy-1.d0).gt.1.d-6) stop 34123
   endif
   !
+  ! Flush thread-local cached energy for this cell before checking/updating temperature
+  !
+  if(use_bw_cache.and.(ray_index.gt.0)) then
+     call bw_cache_flush_cell(id,ray_index)
+  endif
+  !
   ! Determine if the dust temperature(s) and the frequency distribution
   ! for this cell must be recomputed
   !
@@ -8393,12 +8043,13 @@ subroutine do_absorption_event(params,iqactive,ierror)
   !
   if(calctemp) then
      !
-     ! OpenMP Parallellization: Lock this cell (and only continue when succesfully locked)
+     ! OpenMP Parallellization: Lock this cell via striped lock table
      !
-     !$ if(ray_index .gt. 0)then
-     !$    call omp_set_lock(lock(ray_index))
-     !$    cell_locked = .true.
-     !$ end if
+     if((mc_nthreads.gt.1).and.(ray_index.gt.0)) then
+        lidx = mc_lock_idx(ray_index)
+        !$ call omp_set_lock(cell_locks(lidx)%lck)
+        !$ cell_locked = .true.
+     endif
      !
      if(params%itempdecoup.eq.1) then
         !
@@ -8474,7 +8125,7 @@ subroutine do_absorption_event(params,iqactive,ierror)
   ! OpenMP Parallellization: Release lock on this cell
   !
   !$ if(cell_locked) then
-  !$    call omp_unset_lock(lock(ray_index))
+  !$    call omp_unset_lock(cell_locks(lidx)%lck)
   !$    cell_locked = .false.
   !$ endif
   !
@@ -9575,30 +9226,34 @@ subroutine hunt_temp(rho,energy,jlo)
   enddo
   if(x.ge.xx.eqv.ascnd)then
 1    jhi=jlo+inc
-     xx=0.d0
-     do ispec=1,dust_nr_species
-        xx = xx + rho(ispec) * db_enertemp(jhi,ispec)
-     enddo
      if(jhi.gt.n)then
         jhi=n+1
-     else if(x.ge.xx.eqv.ascnd)then
-        jlo=jhi
-        inc=inc+inc
-        goto 1
+     else
+        xx=0.d0
+        do ispec=1,dust_nr_species
+           xx = xx + rho(ispec) * db_enertemp(jhi,ispec)
+        enddo
+        if(x.ge.xx.eqv.ascnd)then
+           jlo=jhi
+           inc=inc+inc
+           goto 1
+        endif
      endif
   else
      jhi=jlo
 2    jlo=jhi-inc
-     xx=0.d0
-     do ispec=1,dust_nr_species
-        xx = xx + rho(ispec) * db_enertemp(jlo,ispec)
-     enddo
      if(jlo.lt.1)then
         jlo=0
-     else if(x.lt.xx.eqv.ascnd)then
-        jhi=jlo
-        inc=inc+inc
-        goto 2
+     else
+        xx=0.d0
+        do ispec=1,dust_nr_species
+           xx = xx + rho(ispec) * db_enertemp(jlo,ispec)
+        enddo
+        if(x.lt.xx.eqv.ascnd)then
+           jhi=jlo
+           inc=inc+inc
+           goto 2
+        endif
      endif
   endif
 3 if(jhi-jlo.eq.1)return
@@ -10787,6 +10442,7 @@ subroutine modified_random_walk(cellx0,cellx1,pos,dir,energy,enerphot,     &
   double precision :: r,theta,phi
   !
   notescaped = .true.
+  nrevents   = 0.d0
   !
   ! Make sure that the direction is normalized
   !
@@ -10986,5 +10642,238 @@ subroutine modified_random_walk(cellx0,cellx1,pos,dir,energy,enerphot,     &
      endif
   enddo
 end subroutine modified_random_walk
+
+
+!--------------------------------------------------------------------------
+!   HASH CELL INDEX TO CACHE-LINE-PADDED STRIPED LOCK TABLE [1..mc_nlocks]
+!--------------------------------------------------------------------------
+integer function mc_lock_idx(icell)
+  implicit none
+  integer, intent(in) :: icell
+  integer(kind=8) :: h
+  h = int(icell, kind=8) * 2654435761_8
+  mc_lock_idx = int(iand(ishft(h, -16), int(mc_nlocks - 1, kind=8))) + 1
+end function mc_lock_idx
+
+
+!--------------------------------------------------------------------------
+!   PER-THREAD DIRECT-MAPPED WRITE-BACK ENERGY CACHE FOR MULTI-SPECIES MCTHERM
+!--------------------------------------------------------------------------
+subroutine bw_cache_add(tid,icell,dum,aa_vec)
+  implicit none
+  integer, intent(in) :: tid,icell
+  double precision, intent(in) :: dum
+  double precision, intent(in) :: aa_vec(dust_nr_species)
+  integer :: slot,old_cell,lidx,ispec
+  integer(kind=8) :: h
+  h = int(icell, kind=8) * 2654435761_8
+  slot = int(iand(ishft(h, -16), bw_cache_mask)) + 1
+  if(bw_caches(tid)%cell(slot).eq.icell) then
+     do ispec=1,dust_nr_species
+        bw_caches(tid)%ener(ispec,slot) = bw_caches(tid)%ener(ispec,slot) + dum * aa_vec(ispec)
+     enddo
+  else
+     old_cell = bw_caches(tid)%cell(slot)
+     if(old_cell.gt.0) then
+        lidx = mc_lock_idx(old_cell)
+        !$ call omp_set_lock(cell_locks(lidx)%lck)
+        do ispec=1,dust_nr_species
+           mc_cumulener(ispec,old_cell) = mc_cumulener(ispec,old_cell) + bw_caches(tid)%ener(ispec,slot)
+        enddo
+        !$ call omp_unset_lock(cell_locks(lidx)%lck)
+     endif
+     bw_caches(tid)%cell(slot) = icell
+     do ispec=1,dust_nr_species
+        bw_caches(tid)%ener(ispec,slot) = dum * aa_vec(ispec)
+     enddo
+  endif
+end subroutine bw_cache_add
+
+
+subroutine bw_cache_flush_cell(tid,icell)
+  implicit none
+  integer, intent(in) :: tid,icell
+  integer :: slot,lidx,ispec
+  integer(kind=8) :: h
+  h = int(icell, kind=8) * 2654435761_8
+  slot = int(iand(ishft(h, -16), bw_cache_mask)) + 1
+  if(bw_caches(tid)%cell(slot).eq.icell) then
+     lidx = mc_lock_idx(icell)
+     !$ call omp_set_lock(cell_locks(lidx)%lck)
+     do ispec=1,dust_nr_species
+        mc_cumulener(ispec,icell) = mc_cumulener(ispec,icell) + bw_caches(tid)%ener(ispec,slot)
+     enddo
+     !$ call omp_unset_lock(cell_locks(lidx)%lck)
+     bw_caches(tid)%cell(slot) = 0
+  endif
+end subroutine bw_cache_flush_cell
+
+
+subroutine bw_cache_flush_all(tid)
+  implicit none
+  integer, intent(in) :: tid
+  integer :: slot,old_cell,lidx,ispec
+  do slot=1,bw_cache_size
+     old_cell = bw_caches(tid)%cell(slot)
+     if(old_cell.gt.0) then
+        lidx = mc_lock_idx(old_cell)
+        !$ call omp_set_lock(cell_locks(lidx)%lck)
+        do ispec=1,dust_nr_species
+           mc_cumulener(ispec,old_cell) = mc_cumulener(ispec,old_cell) + bw_caches(tid)%ener(ispec,slot)
+        enddo
+        !$ call omp_unset_lock(cell_locks(lidx)%lck)
+        bw_caches(tid)%cell(slot) = 0
+     endif
+  enddo
+end subroutine bw_cache_flush_all
+
+
+!--------------------------------------------------------------------------
+!   ZERO-TLS POLARIZED SCATTERING SOURCE ACCUMULATORS (MODES 4 & 5)
+!
+! Accumulate density-weighted Mueller scattering into a contiguous stack
+! buffer using shared geometry/hunt across species and a single striped
+! cell lock (or lock-free in serial) into contiguous mcscat_scatsrc_iquv.
+!--------------------------------------------------------------------------
+subroutine mcscat_accum_mode4(rinu,ridx,rdx,rdy,rdz,path_len,enerav)
+  implicit none
+  integer, intent(in) :: rinu,ridx
+  double precision, intent(in) :: rdx,rdy,rdz,path_len,enerav
+  type(photon) :: phot_loc
+  double precision :: weights(dust_nr_species),src4(1:4),vol_scale
+  integer :: ispec,jlo_hint,lidx
+  !
+  phot_loc%E    = enerav
+  phot_loc%Q    = 0.d0
+  phot_loc%U    = 0.d0
+  phot_loc%V    = 0.d0
+  phot_loc%n(1) = rdx
+  phot_loc%n(2) = rdy
+  phot_loc%n(3) = rdz
+  call polarization_make_s_vector(phot_loc%n,phot_loc%s)
+  vol_scale = path_len / cellvolume(ridx)
+  do ispec=1,dust_nr_species
+     weights(ispec) = dustdens(ispec,ridx) * vol_scale
+  enddo
+  jlo_hint = 0
+  call polarization_randomorient_scatsource_multi(phot_loc,               &
+       mcscat_dirs(:,1),mcscat_svec(:,1),scat_munr,scat_mui_grid(:),     &
+       mc_nrfreq,rinu,dust_nr_species,weights,zmatrix,src4,jlo_hint)
+  if(mc_nthreads.eq.1) then
+     mcscat_scatsrc_iquv(1:4,1,rinu,ridx) = mcscat_scatsrc_iquv(1:4,1,rinu,ridx) + src4(1:4)
+  else
+     lidx = mc_lock_idx(ridx)
+     !$ call omp_set_lock(cell_locks(lidx)%lck)
+     mcscat_scatsrc_iquv(1:4,1,rinu,ridx) = mcscat_scatsrc_iquv(1:4,1,rinu,ridx) + src4(1:4)
+     !$ call omp_unset_lock(cell_locks(lidx)%lck)
+  endif
+end subroutine mcscat_accum_mode4
+
+
+subroutine mcscat_accum_mode5(rinu,ridx,rx,ry,path_len,xxtauabs,phot_in)
+  implicit none
+  integer, intent(in) :: rinu,ridx
+  double precision, intent(in) :: rx,ry,path_len,xxtauabs
+  type(photon), intent(in) :: phot_in
+  type(photon) :: phot_loc
+  double precision :: weights(dust_nr_species),src_buf(1:4,1:mcscat_nrdirs)
+  double precision :: vol_scale,levent,cosphievent,sinphievent,xbk,ybk
+  double precision :: deltaphi,cosdphi,sindphi,dummy
+  integer :: ispec,idirs,jlo_hint,lidx,ndirs
+  !
+  phot_loc = phot_in
+  phot_loc%E = phot_loc%E * xxtauabs
+  phot_loc%Q = phot_loc%Q * xxtauabs
+  phot_loc%U = phot_loc%U * xxtauabs
+  phot_loc%V = phot_loc%V * xxtauabs
+  !
+  ! Validate incoming photon unit vectors ONCE per cell step (not ndirs*nspec times)
+  !
+  dummy = phot_loc%n(1)**2 + phot_loc%n(2)**2 + phot_loc%n(3)**2
+  if(abs(dummy-1.d0).gt.1d-10) then
+     write(stdo,*) 'ERROR in polarization module: n-vector not unit vector'
+     stop 41
+  endif
+  dummy = phot_loc%s(1)**2 + phot_loc%s(2)**2 + phot_loc%s(3)**2
+  if(abs(dummy-1.d0).gt.1d-10) then
+     write(stdo,*) 'ERROR in polarization module: s-vector not unit vector'
+     stop 42
+  endif
+  dummy = phot_loc%n(1)*phot_loc%s(1) + phot_loc%n(2)*phot_loc%s(2) + phot_loc%n(3)*phot_loc%s(3)
+  if(abs(dummy).gt.1d-10) then
+     write(stdo,*) 'ERROR in polarization module: s-vector not perpendicular to n-vector'
+     stop 43
+  endif
+  !
+  ndirs = mcscat_nrdirs
+  if(dust_2daniso) then
+     if(ndirs.ne.dust_2daniso_nphi+1) stop 2067
+     levent = sqrt(rx*rx + ry*ry)
+     if(levent.gt.0.d0) then
+        cosphievent   = rx / levent
+        sinphievent   = ry / levent
+        xbk           = phot_loc%n(1)
+        ybk           = phot_loc%n(2)
+        phot_loc%n(1) =  cosphievent * xbk + sinphievent * ybk
+        phot_loc%n(2) = -sinphievent * xbk + cosphievent * ybk
+        xbk           = phot_loc%s(1)
+        ybk           = phot_loc%s(2)
+        phot_loc%s(1) =  cosphievent * xbk + sinphievent * ybk
+        phot_loc%s(2) = -sinphievent * xbk + cosphievent * ybk
+     endif
+     deltaphi = twopi / dust_2daniso_nphi
+     cosdphi  = cos(deltaphi)
+     sindphi  = sin(deltaphi)
+  endif
+  !
+  vol_scale = path_len / cellvolume(ridx)
+  do ispec=1,dust_nr_species
+     weights(ispec) = dustdens(ispec,ridx) * vol_scale
+  enddo
+  !
+  jlo_hint = 0
+  if(dust_2daniso) then
+     do idirs=1,ndirs
+        call polarization_randomorient_scatsource_multi(phot_loc,            &
+             mcscat_dirs(:,idirs),mcscat_svec(:,idirs),scat_munr,            &
+             scat_mui_grid(:),mc_nrfreq,rinu,dust_nr_species,weights,        &
+             zmatrix,src_buf(:,idirs),jlo_hint)
+        xbk           = phot_loc%n(1)
+        ybk           = phot_loc%n(2)
+        phot_loc%n(1) = cosdphi * xbk - sindphi * ybk
+        phot_loc%n(2) = sindphi * xbk + cosdphi * ybk
+        xbk           = phot_loc%s(1)
+        ybk           = phot_loc%s(2)
+        phot_loc%s(1) = cosdphi * xbk - sindphi * ybk
+        phot_loc%s(2) = sindphi * xbk + cosdphi * ybk
+     enddo
+  else
+     do idirs=1,ndirs
+        call polarization_randomorient_scatsource_multi(phot_loc,            &
+             mcscat_dirs(:,idirs),mcscat_svec(:,idirs),scat_munr,            &
+             scat_mui_grid(:),mc_nrfreq,rinu,dust_nr_species,weights,        &
+             zmatrix,src_buf(:,idirs),jlo_hint)
+     enddo
+  endif
+  !
+  if(mc_nthreads.eq.1) then
+     do idirs=1,ndirs
+        mcscat_scatsrc_iquv(1,idirs,rinu,ridx) = mcscat_scatsrc_iquv(1,idirs,rinu,ridx) + src_buf(1,idirs)
+        mcscat_scatsrc_iquv(2,idirs,rinu,ridx) = mcscat_scatsrc_iquv(2,idirs,rinu,ridx) + src_buf(2,idirs)
+        mcscat_scatsrc_iquv(3,idirs,rinu,ridx) = mcscat_scatsrc_iquv(3,idirs,rinu,ridx) + src_buf(3,idirs)
+        mcscat_scatsrc_iquv(4,idirs,rinu,ridx) = mcscat_scatsrc_iquv(4,idirs,rinu,ridx) + src_buf(4,idirs)
+     enddo
+  else
+     lidx = mc_lock_idx(ridx)
+     !$ call omp_set_lock(cell_locks(lidx)%lck)
+     do idirs=1,ndirs
+        mcscat_scatsrc_iquv(1,idirs,rinu,ridx) = mcscat_scatsrc_iquv(1,idirs,rinu,ridx) + src_buf(1,idirs)
+        mcscat_scatsrc_iquv(2,idirs,rinu,ridx) = mcscat_scatsrc_iquv(2,idirs,rinu,ridx) + src_buf(2,idirs)
+        mcscat_scatsrc_iquv(3,idirs,rinu,ridx) = mcscat_scatsrc_iquv(3,idirs,rinu,ridx) + src_buf(3,idirs)
+        mcscat_scatsrc_iquv(4,idirs,rinu,ridx) = mcscat_scatsrc_iquv(4,idirs,rinu,ridx) + src_buf(4,idirs)
+     enddo
+     !$ call omp_unset_lock(cell_locks(lidx)%lck)
+  endif
+end subroutine mcscat_accum_mode5
 
 end module montecarlo_module

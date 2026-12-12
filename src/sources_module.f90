@@ -23,8 +23,10 @@ module sources_module
   ! Some basic arrays
   !
   double precision, allocatable :: sources_frequencies(:)
+  double precision, allocatable :: sources_freq_c1(:),sources_freq_c2(:)
   double precision, allocatable :: sources_dustdens(:),sources_dusttemp(:)
   double precision, allocatable :: sources_dustkappa_a(:,:),sources_dustkappa_s(:,:)
+  double precision, allocatable :: sources_dustkappa_tot(:,:)
   double precision, allocatable :: sources_alpha_a(:),sources_alpha_s(:)
   !
   ! Arrays for the aligned grains mode
@@ -75,6 +77,12 @@ module sources_module
   !$OMP THREADPRIVATE(sources_dustdens,sources_dusttemp)
   !!!!!!$OMP THREADPRIVATE(sources_dustkappa_a,sources_dustkappa_s)
   !$OMP THREADPRIVATE(sources_alpha_a,sources_alpha_s)
+  !$OMP THREADPRIVATE(sources_local_doppler_curr,sources_local_turb_curr,sources_local_temp_curr)
+  !$OMP THREADPRIVATE(sources_local_line_nup_curr,sources_local_line_ndown_curr)
+  !$OMP THREADPRIVATE(sources_local_doppler_prev,sources_local_turb_prev,sources_local_temp_prev)
+  !$OMP THREADPRIVATE(sources_local_line_nup_prev,sources_local_line_ndown_prev)
+  !$OMP THREADPRIVATE(sources_local_doppler_end,sources_local_turb_end,sources_local_temp_end)
+  !$OMP THREADPRIVATE(sources_local_line_nup_end,sources_local_line_ndown_end)
 contains
 
 !-------------------------------------------------------------------
@@ -103,6 +111,18 @@ subroutine sources_init(nrfreq,frequencies,secondorder,doppcatch)
      stop
   endif
   sources_frequencies(1:nrfreq) = frequencies(1:nrfreq)
+  if(allocated(sources_freq_c1)) deallocate(sources_freq_c1)
+  if(allocated(sources_freq_c2)) deallocate(sources_freq_c2)
+  allocate(sources_freq_c1(1:sources_nrfreq),sources_freq_c2(1:sources_nrfreq),STAT=ierr)
+  if(ierr.ne.0) then
+     write(stdo,*) 'ERROR in sources module: Could not allocate sources_freq_c1/c2 arrays'
+     stop
+  endif
+  do inu=1,sources_nrfreq
+     sources_freq_c1(inu) = 4.7989d-11 * sources_frequencies(inu)
+     sources_freq_c2(inu) = 1.47455d-47 * sources_frequencies(inu) * &
+                            sources_frequencies(inu) * sources_frequencies(inu)
+  enddo
   !
   ! Allocate the arrays for the dust 
   !
@@ -130,6 +150,11 @@ subroutine sources_init(nrfreq,frequencies,secondorder,doppcatch)
      if(ierr.ne.0) then
         write(stdo,*) 'ERROR in sources module: Could not allocate sources_dustkappa_s()'
         stop 
+     endif
+     allocate(sources_dustkappa_tot(1:nrfreq,1:dust_nr_species),STAT=ierr)
+     if(ierr.ne.0) then
+        write(stdo,*) 'ERROR in sources module: Could not allocate sources_dustkappa_tot()'
+        stop
      endif
      !$OMP PARALLEL
      allocate(sources_alpha_a(1:dust_nr_species),STAT=ierr)
@@ -161,13 +186,17 @@ subroutine sources_init(nrfreq,frequencies,secondorder,doppcatch)
      ! If scattering_mode is 0, then put kappa_s to zero
      ! 
      if(scattering_mode.eq.0) then
-!        write(stdo,*) 'In Sources initialization: found that scattering_mode==0, so putting kappa_scat=0.'
-        do inu=1,sources_nrfreq
-           do ispec=1,dust_nr_species
+        do ispec=1,dust_nr_species
+           do inu=1,sources_nrfreq
               sources_dustkappa_s(inu,ispec) = 0.d0
            enddo
         enddo
      endif
+     do ispec=1,dust_nr_species
+        do inu=1,sources_nrfreq
+           sources_dustkappa_tot(inu,ispec) = sources_dustkappa_a(inu,ispec) + sources_dustkappa_s(inu,ispec)
+        enddo
+     enddo
      !
      ! Grain alignment mode
      !
@@ -326,6 +355,7 @@ subroutine sources_partial_cleanup()
   !$OMP END PARALLEL
   if(allocated(sources_dustkappa_a)) deallocate(sources_dustkappa_a)
   if(allocated(sources_dustkappa_s)) deallocate(sources_dustkappa_s)
+  if(allocated(sources_dustkappa_tot)) deallocate(sources_dustkappa_tot)
   !$OMP PARALLEL
   if(allocated(sources_alpha_a)) deallocate(sources_alpha_a)
   if(allocated(sources_alpha_s)) deallocate(sources_alpha_s)
@@ -349,6 +379,8 @@ subroutine sources_cleanup()
   ! Deallocate the frequency array
   !
   if(allocated(sources_frequencies)) deallocate(sources_frequencies)
+  if(allocated(sources_freq_c1)) deallocate(sources_freq_c1)
+  if(allocated(sources_freq_c2)) deallocate(sources_freq_c2)
   sources_nrfreq = 0
   !
   ! ...Any vertex grid arrays for the sources module
@@ -370,12 +402,14 @@ subroutine sources_cleanup()
   if(allocated(sources_vertex_line_ndown)) deallocate(sources_vertex_line_ndown)
   if(allocated(sources_cell_line_nup)) deallocate(sources_cell_line_nup)
   if(allocated(sources_cell_line_ndown)) deallocate(sources_cell_line_ndown)
+  !$OMP PARALLEL
   if(allocated(sources_local_line_nup_curr)) deallocate(sources_local_line_nup_curr)
   if(allocated(sources_local_line_ndown_curr)) deallocate(sources_local_line_ndown_curr)
   if(allocated(sources_local_line_nup_prev)) deallocate(sources_local_line_nup_prev)
   if(allocated(sources_local_line_ndown_prev)) deallocate(sources_local_line_ndown_prev)
   if(allocated(sources_local_line_nup_end)) deallocate(sources_local_line_nup_end)
   if(allocated(sources_local_line_ndown_end)) deallocate(sources_local_line_ndown_end)
+  !$OMP END PARALLEL
   !
   ! Stellar source templates
   !
@@ -717,21 +751,25 @@ end subroutine lines_compute_and_store_local_populations
 !-------------------------------------------------------------------------
 subroutine sources_get_src_alp(inu0,inu1,nf,src,alp,inclstokes)
   implicit none
-  integer :: ispec,inu,itemplate,inu0,inu1,nf,ilevel,ilevsub
+  integer :: ispec,inu,itemplate,inu0,inu1,nf,ilevel,ilevsub,ridx
   double precision :: dum,dummy,src(nf,1:4),alp(nf)
   double precision :: xav,yav,zav
-  double precision :: rlen,cosp,sinp,cost,sint,vx,vy,vz
+  double precision :: rlen,cosp,sinp,cost,sint,vx,vy,vz,inv_rcyl,inv_rlen
   double precision :: velgrad,turb
   double precision :: levent,phievent
+  double precision :: rho_s,temp_s,t_cached,inv_t,c1_min,c1_max,c1_mid,c1_span
+  double precision :: x_mid,dx_max,e_mid,em1_mid,dx,expm1_dx,xx,inv_alp
+  double precision :: bnu_loc(inu0:inu1)
   integer :: iphievent
-  logical :: inclstokes
+  logical :: inclstokes,bnu_nonzero
+  ridx = ray_index
   !
   ! Find the local dust densities
   !
   if(rt_incl_dust) then
-     if(ray_index.ge.1) then
-        sources_dustdens(:) = dustdens(:,ray_index)
-        sources_dusttemp(:) = dusttemp(:,ray_index)
+     if(ridx.ge.1) then
+        sources_dustdens(:) = dustdens(:,ridx)
+        sources_dusttemp(:) = dusttemp(:,ridx)
      else
         sources_dustdens(:) = 0.d0
         sources_dusttemp(:) = 1.d0
@@ -762,23 +800,13 @@ subroutine sources_get_src_alp(inu0,inu1,nf,src,alp,inclstokes)
            !
            do ispec=1,lines_nr_species
               if(lines_species_fullmolec(ispec)) then           
-                 !
-                 !##########################################################
-                 ! NOTE: For testing purposes (can later be removed)
-                 !       we will put these unused level populations
-                 !       to 1D90, to enforce an error if they are
-                 !       accidently used.
-                 !
-                 lines_ray_levpop(:,ispec,1) = 1d90
-                 !##########################################################
-                 !
-                 ! Now copy the levels from the big array to the local
-                 ! array
-                 !
+                 if(debug_check_all.ne.0) then
+                    lines_ray_levpop(:,ispec,1) = 1d90
+                 endif
                  do ilevsub=1,lines_nrlevels_subset(ispec)
                     ilevel = lines_levels_subset(ilevsub,ispec)
                     lines_ray_levpop(ilevel,ispec,1) =            &
-                         lines_levelpop(ilevsub,ispec,ray_index)
+                         lines_levelpop(ilevsub,ispec,ridx)
                  enddo
               endif
            enddo
@@ -953,25 +981,23 @@ subroutine sources_get_src_alp(inu0,inu1,nf,src,alp,inclstokes)
            ! v_r, i.e. cm/s) and component 3 is the v_phi component (also
            ! in the same unit: cm/s).
            !
-           xav   = 0.5d0 * ( ray_cart_x + ray_prev_x )
-           yav   = 0.5d0 * ( ray_cart_y + ray_prev_y )
-           zav   = 0.5d0 * ( ray_cart_z + ray_prev_z )
-           dummy = xav**2+yav**2
-           rlen  = sqrt(dummy+zav**2)+1d-90
-           dummy = sqrt(dummy)+1d-90
-           cosp  = xav/dummy
-           sinp  = yav/dummy
-           cost  = zav/rlen
-           sint  = dummy/rlen
-           dummy = sint * gasvelocity(1,ray_index) +   &
-                   cost * gasvelocity(2,ray_index) 
-           vx    = cosp * dummy - sinp * gasvelocity(3,ray_index)
-           vy    = sinp * dummy + cosp * gasvelocity(3,ray_index)
-           vz    = cost * gasvelocity(1,ray_index) -   &
-                   sint * gasvelocity(2,ray_index)
-           dummy = vx * ray_cart_dirx +   &
-                   vy * ray_cart_diry +   &
-                   vz * ray_cart_dirz
+           xav      = 0.5d0 * ( ray_cart_x + ray_prev_x )
+           yav      = 0.5d0 * ( ray_cart_y + ray_prev_y )
+           zav      = 0.5d0 * ( ray_cart_z + ray_prev_z )
+           dummy    = xav*xav + yav*yav
+           rlen     = sqrt(dummy + zav*zav) + 1d-90
+           dummy    = sqrt(dummy) + 1d-90
+           inv_rcyl = 1.d0 / dummy
+           inv_rlen = 1.d0 / rlen
+           cosp     = xav * inv_rcyl
+           sinp     = yav * inv_rcyl
+           cost     = zav * inv_rlen
+           sint     = dummy * inv_rlen
+           dummy    = sint * gasvelocity(1,ridx) + cost * gasvelocity(2,ridx)
+           vx       = cosp * dummy - sinp * gasvelocity(3,ridx)
+           vy       = sinp * dummy + cosp * gasvelocity(3,ridx)
+           vz       = cost * gasvelocity(1,ridx) - sint * gasvelocity(2,ridx)
+           dummy    = vx * ray_cart_dirx + vy * ray_cart_diry + vz * ray_cart_dirz
         else
            stop 501
         endif
@@ -1001,129 +1027,149 @@ subroutine sources_get_src_alp(inu0,inu1,nf,src,alp,inclstokes)
   !
   ! Now only add sources if ray_index.gt.0
   !
-  if(ray_index.gt.0) then
+  if(ridx.gt.0) then
      !
-     ! ...Add the dust emission and extinction
-     !
-     ! IMPORTANT NOTE: If we include grain alignment, then the dust
-     !    opacities must be dealt with in a more complex manner:
-     !    the opacity then becomes a matrix which, if the coordinate
-     !    basis in the image plane is appropriately rotated, 
-     !    becomes diagonal. Nevertheless the diagonal components
-     !    of this Mueller matrix, i.e. the opacities for the
-     !    different Stokes components are different for the Stokes
-     !    components. This cannot be done here, because in this
-     !    subroutine we assume that the opacity is isotropic. 
-     !    So if grain alignment is included, we skip the dust
-     !    opacity and emissivity here; assuming they are dealt
-     !    with properly in the other parts of the code. 
+     ! ...Add the dust emission and extinction (species outer, unit-stride in inu;
+     !    reuses B_nu across identical temperatures and uses exact 1-exp Horner
+     !    expansion across narrow spectral line cubes).
      !
      if(rt_incl_dust) then
-        do inu=inu0,inu1
-           if(alignment_mode.eq.0) then
-              !
-              ! Find the the dust continuum extinction coefficients
-              !
-              do ispec=1,dust_nr_species
-                 sources_alpha_a(ispec) = sources_dustdens(ispec) * sources_dustkappa_a(inu,ispec)
-                 sources_alpha_s(ispec) = sources_dustdens(ispec) * sources_dustkappa_s(inu,ispec)
-                 alp(inu) = alp(inu) + sources_alpha_a(ispec) + sources_alpha_s(ispec)
+        if(alignment_mode.eq.0) then
+           c1_min = sources_freq_c1(inu0)
+           c1_max = c1_min
+           do inu=inu0+1,inu1
+              if(sources_freq_c1(inu).lt.c1_min) c1_min = sources_freq_c1(inu)
+              if(sources_freq_c1(inu).gt.c1_max) c1_max = sources_freq_c1(inu)
+           enddo
+           c1_mid   = 0.5d0 * (c1_min + c1_max)
+           c1_span  = 0.5d0 * (c1_max - c1_min)
+           t_cached = -1.d0
+           bnu_nonzero = .false.
+           do ispec=1,dust_nr_species
+              rho_s = dustdens(ispec,ridx)
+              if(rho_s.eq.0.d0) cycle
+              do inu=inu0,inu1
+                 alp(inu) = alp(inu) + rho_s * sources_dustkappa_tot(inu,ispec)
               enddo
-              ! 
-              ! The source function. First the thermal part.
-              !
-              do ispec=1,dust_nr_species
-                 src(inu,1) = src(inu,1) + sources_alpha_a(ispec) *                       &
-                      bplanck(sources_dusttemp(ispec),sources_frequencies(inu))
-              enddo
-           else
-              !
-              ! For alignment mode: only do scattering part of angle-averaged opacity
-              !
-              do ispec=1,dust_nr_species
-                 sources_alpha_s(ispec) = sources_dustdens(ispec) * sources_dustkappa_s(inu,ispec)
-                 alp(inu) = alp(inu) + sources_alpha_s(ispec)
-              enddo
-           endif
-           !
-           ! Then the scattering part; this part also should be done for aligned grains
-           !
-           if(scattering_mode.ge.1) then
-              if(.not.dust_2daniso) then
-                 !
-                 ! Normal 3-D case
-                 !
-                 if(inclstokes) then
-                    if(camera_mcscat_monochromatic) then
-                       src(inu,1:4) = src(inu,1:4) + mcscat_scatsrc_iquv(1,ray_index,1:4,mcscat_current_dir)
+              temp_s = dusttemp(ispec,ridx)
+              if(temp_s.gt.0.d0) then
+                 if(temp_s.ne.t_cached) then
+                    t_cached = temp_s
+                    inv_t    = 1.d0 / temp_s
+                    x_mid    = c1_mid * inv_t
+                    dx_max   = c1_span * inv_t
+                    if((x_mid - dx_max).gt.709.78271d0) then
+                       bnu_nonzero = .false.
                     else
-                       src(inu,1:4) = src(inu,1:4) + mcscat_scatsrc_iquv(inu,ray_index,1:4,mcscat_current_dir)
+                       bnu_nonzero = .true.
+                       if((dx_max.le.1.d-2).and.((x_mid + dx_max).lt.709.7d0)) then
+                          e_mid   = exp(x_mid)
+                          em1_mid = e_mid - 1.d0
+                          do inu=inu0,inu1
+                             dx = (sources_freq_c1(inu) - c1_mid) * inv_t
+                             expm1_dx = dx * (1.d0 + dx*(0.5d0 + dx*((1.d0/6.d0) + &
+                                        dx*((1.d0/24.d0) + dx*((1.d0/120.d0) + dx*(1.d0/720.d0))))))
+                             bnu_loc(inu) = sources_freq_c2(inu) / (em1_mid + e_mid * expm1_dx) + 1.d-290
+                          enddo
+                       else
+                          do inu=inu0,inu1
+                             xx = sources_freq_c1(inu) * inv_t
+                             if(xx.gt.709.78271d0) then
+                                bnu_loc(inu) = 0.d0
+                             else
+                                bnu_loc(inu) = sources_freq_c2(inu) / (exp(xx) - 1.d0) + 1.d-290
+                             endif
+                          enddo
+                       endif
                     endif
+                 endif
+                 if(bnu_nonzero) then
+                    do inu=inu0,inu1
+                       src(inu,1) = src(inu,1) + (rho_s * sources_dustkappa_a(inu,ispec)) * bnu_loc(inu)
+                    enddo
+                 endif
+              endif
+           enddo
+        else
+           do ispec=1,dust_nr_species
+              rho_s = dustdens(ispec,ridx)
+              if(rho_s.eq.0.d0) cycle
+              do inu=inu0,inu1
+                 alp(inu) = alp(inu) + rho_s * sources_dustkappa_s(inu,ispec)
+              enddo
+           enddo
+        endif
+        !
+        ! Then the scattering part; hoist 2D azimuthal index outside frequency loop
+        !
+        if(scattering_mode.ge.1) then
+           if(.not.dust_2daniso) then
+              if(inclstokes) then
+                 if(camera_mcscat_monochromatic) then
+                    do inu=inu0,inu1
+                       src(inu,1:4) = src(inu,1:4) + mcscat_scatsrc_iquv(1:4,mcscat_current_dir,1,ridx)
+                    enddo
                  else
-                    if(camera_mcscat_monochromatic) then
-                       src(inu,1) = src(inu,1) + mcscat_scatsrc_iquv(1,ray_index,1,mcscat_current_dir)
-                    else
-                       src(inu,1) = src(inu,1) + mcscat_scatsrc_iquv(inu,ray_index,1,mcscat_current_dir)
-                    endif
+                    do inu=inu0,inu1
+                       src(inu,1:4) = src(inu,1:4) + mcscat_scatsrc_iquv(1:4,mcscat_current_dir,inu,ridx)
+                    enddo
                  endif
               else
-                 !
-                 ! Special 2-D axisymmetric mode for spherical coordinates
-                 !
-                 ! First find the "average" position along this ray segment
-                 !
-                 xav = 0.5d0 * ( ray_cart_x + ray_prev_x )
-                 yav = 0.5d0 * ( ray_cart_y + ray_prev_y )
-                 zav = 0.5d0 * ( ray_cart_z + ray_prev_z )
-                 !
-                 ! Find the phi angle of position
-                 !
-                 levent   = sqrt(xav**2+yav**2)
-                 if(abs(xav).gt.1d-8*levent) then
-                    phievent = atan(yav/xav)
-                    if(phievent.lt.0.d0) then
-                       phievent = phievent + pi
-                    endif
-                    if(yav.lt.0.d0) then
-                       phievent = phievent + pi
-                    endif
+                 if(camera_mcscat_monochromatic) then
+                    do inu=inu0,inu1
+                       src(inu,1) = src(inu,1) + mcscat_scatsrc_iquv(1,mcscat_current_dir,1,ridx)
+                    enddo
                  else
-                    if(yav.gt.0.d0) then
-                       phievent = pihalf
-                    else
-                       phievent = pi+pihalf
-                    endif
+                    do inu=inu0,inu1
+                       src(inu,1) = src(inu,1) + mcscat_scatsrc_iquv(1,mcscat_current_dir,inu,ridx)
+                    enddo
                  endif
-                 !
-                 ! Find the index of this phi-cell 
-                 !
-                 iphievent = floor(dust_2daniso_nphi*phievent/twopi) + 1
-                 if(iphievent.eq.dust_2daniso_nphi+1) then
-                    iphievent = dust_2daniso_nphi
-                 endif
-                 !
-                 ! Now add the scattering source function
-                 !
-                 if(inclstokes) then
-                    if(camera_mcscat_monochromatic) then
-                       src(inu,1:4) = src(inu,1:4) + 0.5d0 * mcscat_scatsrc_iquv(1,ray_index,1:4,iphievent) + &
-                                                     0.5d0 * mcscat_scatsrc_iquv(1,ray_index,1:4,iphievent+1)
-                    else
-                       src(inu,1:4) = src(inu,1:4) + 0.5d0 * mcscat_scatsrc_iquv(inu,ray_index,1:4,iphievent) + &
-                                                     0.5d0 * mcscat_scatsrc_iquv(inu,ray_index,1:4,iphievent+1)
-                    endif
+              endif
+           else
+              xav = 0.5d0 * ( ray_cart_x + ray_prev_x )
+              yav = 0.5d0 * ( ray_cart_y + ray_prev_y )
+              zav = 0.5d0 * ( ray_cart_z + ray_prev_z )
+              levent = sqrt(xav*xav + yav*yav)
+              if(abs(xav).gt.1d-8*levent) then
+                 phievent = atan(yav/xav)
+                 if(phievent.lt.0.d0) phievent = phievent + pi
+                 if(yav.lt.0.d0) phievent = phievent + pi
+              else
+                 if(yav.gt.0.d0) then
+                    phievent = pihalf
                  else
-                    if(camera_mcscat_monochromatic) then
-                       src(inu,1) = src(inu,1) + 0.5d0 * mcscat_scatsrc_iquv(1,ray_index,1,iphievent) + &
-                                                 0.5d0 * mcscat_scatsrc_iquv(1,ray_index,1,iphievent+1)
-                    else
-                       src(inu,1) = src(inu,1) + 0.5d0 * mcscat_scatsrc_iquv(inu,ray_index,1,iphievent) + &
-                                                 0.5d0 * mcscat_scatsrc_iquv(inu,ray_index,1,iphievent+1)
-                    endif
+                    phievent = pi + pihalf
+                 endif
+              endif
+              iphievent = floor(dust_2daniso_nphi*phievent/twopi) + 1
+              if(iphievent.eq.dust_2daniso_nphi+1) iphievent = dust_2daniso_nphi
+              if(inclstokes) then
+                 if(camera_mcscat_monochromatic) then
+                    do inu=inu0,inu1
+                       src(inu,1:4) = src(inu,1:4) + 0.5d0 * (mcscat_scatsrc_iquv(1:4,iphievent,1,ridx) + &
+                                                              mcscat_scatsrc_iquv(1:4,iphievent+1,1,ridx))
+                    enddo
+                 else
+                    do inu=inu0,inu1
+                       src(inu,1:4) = src(inu,1:4) + 0.5d0 * (mcscat_scatsrc_iquv(1:4,iphievent,inu,ridx) + &
+                                                              mcscat_scatsrc_iquv(1:4,iphievent+1,inu,ridx))
+                    enddo
+                 endif
+              else
+                 if(camera_mcscat_monochromatic) then
+                    do inu=inu0,inu1
+                       src(inu,1) = src(inu,1) + 0.5d0 * (mcscat_scatsrc_iquv(1,iphievent,1,ridx) + &
+                                                          mcscat_scatsrc_iquv(1,iphievent+1,1,ridx))
+                    enddo
+                 else
+                    do inu=inu0,inu1
+                       src(inu,1) = src(inu,1) + 0.5d0 * (mcscat_scatsrc_iquv(1,iphievent,inu,ridx) + &
+                                                          mcscat_scatsrc_iquv(1,iphievent+1,inu,ridx))
+                    enddo
                  endif
               endif
            endif
-        enddo
+        endif
      endif
      !
      ! ...Then the continuous stellar source part
@@ -1174,12 +1220,17 @@ subroutine sources_get_src_alp(inu0,inu1,nf,src,alp,inclstokes)
      ! Now divide by the total opacity to obtain the source function
      !
      if(inclstokes) then
-        src(inu0:inu1,1) = src(inu0:inu1,1) / ( alp(inu0:inu1) + 1d-199 )
-        src(inu0:inu1,2) = src(inu0:inu1,2) / ( alp(inu0:inu1) + 1d-199 )
-        src(inu0:inu1,3) = src(inu0:inu1,3) / ( alp(inu0:inu1) + 1d-199 )
-        src(inu0:inu1,4) = src(inu0:inu1,4) / ( alp(inu0:inu1) + 1d-199 )
+        do inu=inu0,inu1
+           inv_alp    = 1.d0 / (alp(inu) + 1d-199)
+           src(inu,1) = src(inu,1) * inv_alp
+           src(inu,2) = src(inu,2) * inv_alp
+           src(inu,3) = src(inu,3) * inv_alp
+           src(inu,4) = src(inu,4) * inv_alp
+        enddo
      else
-        src(inu0:inu1,1)   = src(inu0:inu1,1) / ( alp(inu0:inu1) + 1d-199 )
+        do inu=inu0,inu1
+           src(inu,1) = src(inu,1) / (alp(inu) + 1d-199)
+        enddo
      endif
   endif
   !
@@ -1208,15 +1259,9 @@ end subroutine sources_get_src_alp
 !--------------------------------------------------------------------------
 subroutine sources_compute_snualphanu_at_vertices(inu,inclstokes)
   implicit none
-  integer :: inu,icell,ivt,ix,iy,iz,cnt,icnt
-  integer :: ixx,iyy,izz
-  double precision :: nu,snu(1:4),anu,dpl,trb,tmp
-  double precision :: r,theta,phi
-  double precision :: dirx,diry,dirz,xbk,ybk,zbk
-  double precision, allocatable :: src(:,:),alp(:)
-  double precision, allocatable :: nup(:),ndown(:)
-  type(amr_branch), pointer :: b
-  logical :: inclstokes
+  integer :: inu,nact
+  double precision :: dirx,diry,dirz
+  logical :: inclstokes,can_parallel_cells
   !
   ! Check if frequency index is in range
   !
@@ -1225,263 +1270,277 @@ subroutine sources_compute_snualphanu_at_vertices(inu,inclstokes)
      write(stdo,*) '      inu out of range.'
      stop
   endif
-  !
-  ! Allocate temporary arrays
-  !
-  allocate(src(1:sources_nrfreq,1:4))
-  allocate(alp(1:sources_nrfreq))
-  if(sources_catch_doppler_line) then
-     allocate(nup(1:sources_vertex_lines_nractivetot))
-     allocate(ndown(1:sources_vertex_lines_nractivetot))
+  if(sources_localobserver) then
+     write(stdo,*) 'Local observer for now not possible in second order integration'
+     stop
   endif
   !
-  ! Get frequency
+  ! Capture observer direction from thread 0 before entering parallel region
+  ! because ray_cart_dirx/y/z are THREADPRIVATE.
   !
-  nu = sources_frequencies(inu)
+  dirx = ray_cart_dirx
+  diry = ray_cart_diry
+  dirz = ray_cart_dirz
+  nact = sources_vertex_lines_nractivetot
+  !
+  ! On-the-fly LVG/optthin/userdef line modes (lines_mode <= -2), Voigt userdef
+  ! profiles, and userdef_srcalp can touch shared module state; all standard
+  ! continuum, precomputed-population, and on-the-fly LTE modes are thread-safe.
+  !
+  can_parallel_cells = (.not.rt_incl_userdef_srcalp) .and. &
+       ((.not.rt_incl_lines) .or. ((lines_mode.ge.-1).and.(lines_profile.eq.0)))
   !
   ! Fill the cell center values of j_nu and alpha_nu
   !
-  do icell=1,nrcells
-     !
-     ! Find the position of the cell
-     !
-     if(amr_tree_present) then
-        !
-        ! The AMR tree is present, so we get our information from there
-        !
-        ! Get the current cell index
-        !
-        ray_index = cellindex(icell)
-        !
-        ! Set the coordinates
-        !
-        b => amr_index_to_leaf(ray_index)%link
-        if(.not.associated(b)) stop 3130
-        ray_cart_x = amr_finegrid_xc(b%ixyzf(1),1,b%level)
-        ray_cart_y = amr_finegrid_xc(b%ixyzf(2),2,b%level)
-        ray_cart_z = amr_finegrid_xc(b%ixyzf(3),3,b%level)
-     else
-        !
-        ! We have a regular grid, so no AMR tree available
-        !
-        ray_index = icell
-        call amr_regular_get_ixyz(ray_index,ixx,iyy,izz)
-        ray_cart_x = amr_finegrid_xc(ixx,1,0)
-        ray_cart_y = amr_finegrid_xc(iyy,2,0)
-        ray_cart_z = amr_finegrid_xc(izz,3,0)
-     endif
-     !
-     ! If spherical coordinates, then convert to cartesian
-     ! BUGFIX: 06.03.2015-2
-     !
-     if((igrid_coord.ge.100).and.(igrid_coord.lt.200)) then
-        r          = ray_cart_x
-        theta      = ray_cart_y
-        phi        = ray_cart_z
-        ray_cart_x = r*sin(theta)*cos(phi)
-        ray_cart_y = r*sin(theta)*sin(phi)
-        ray_cart_z = r*cos(theta)
-     endif
-     !
-     ! Copy also to prev
-     !
-     ray_prev_x = ray_cart_x
-     ray_prev_y = ray_cart_y
-     ray_prev_z = ray_cart_z
-     !
-     ! If local observer, set the direction vector. For an observer
-     ! at infinity this direction will be the same for all cells, and
-     ! will thus be set beforehand, at the start of this routine.
-     !
-     if(sources_localobserver) then
-        write(stdo,*) 'Local observer for now not possible in second order integration'
-        stop
-     endif
-     !
-     ! Compute the j_nu and alpha_nu, as well as (if requested)
-     ! the line level populations and other line-related stuff.
-     ! Note that if 'sources_catch_doppler_line' is switched on,
-     ! we only calculate what is needed to compute the line 
-     ! j_nu and alpha_nu; we do not add these to the src and alp
-     ! yet. If this option is not set, then we DO add them to
-     ! the src and alp.
-     !
-     call sources_get_src_alp(inu,inu,sources_nrfreq,src,alp,inclstokes)
-     !
-     ! Fill the anu and jnu
-     !
-     sources_cell_anu(ray_index) = alp(inu)
-     if(inclstokes) then
-        if(sources_interpol_jnu) then
-           sources_cell_snu(ray_index,1:4) = src(inu,1:4)*alp(inu)
-        else
-           sources_cell_snu(ray_index,1:4) = src(inu,1:4)
-        endif
-     else
-        if(sources_interpol_jnu) then
-           sources_cell_snu(ray_index,1) = src(inu,1)*alp(inu)
-        else
-           sources_cell_snu(ray_index,1) = src(inu,1)
-        endif
-     endif
-     !
-     ! If sources_catch_doppler_line option is set, then fill the line stuff
-     !
-     if(sources_catch_doppler_line) then
-        !
-        ! The line-of-sight Doppler shift at this point
-        !
-        sources_cell_doppler(ray_index) = lines_ray_doppler(1)
-!        !
-!        ! The local microturbulence at this point
-!        !
-!        sources_cell_turb(ray_index) = lines_ray_turb(1)
-!        !
-!        ! The local temperature at this point
-!        ! NOTE: THIS IS NOT REALLY NECESSARY. DOUBLE STORAGE...
-!        ! 
-!        sources_cell_temp(ray_index) = gastemp(ray_index)
-!
-!       Get the nup and ndown        
-!
-        call lines_get_active_nup_ndown(sources_vertex_lines_nractivetot, &
-             nup,ndown)
-        do icnt=1,sources_vertex_lines_nractivetot
-           sources_cell_line_nup(icnt,ray_index)   = nup(icnt)
-           sources_cell_line_ndown(icnt,ray_index) = ndown(icnt)
-        enddo
-     endif
-  enddo
+  !$OMP PARALLEL IF(can_parallel_cells)
+  call sources_vertex_fill_cells()
+  !$OMP END PARALLEL
   !
-  ! Now average these onto the corner cells
+  ! Now average these onto the corner vertices (always thread-safe and
+  ! bit-for-bit identical to serial because each vertex writes a disjoint index).
   !
-  do ivt=1,amr_nr_vertices
-     snu(1:4)=0.d0
-     anu=0.d0
-     cnt=0
-     if(sources_catch_doppler_line) then
-        dpl        = 0.d0
-        trb        = 0.d0
-        tmp        = 0.d0
-        nup(:)     = 0.d0
-        ndown(:)   = 0.d0
-     endif
-     if(.not.amr_tree_present) then
-        call amr_regular_get_vertex_ixyz(ivt,ixx,iyy,izz)
-     endif
-     do iz=1,1+amr_zdim
-        do iy=1,1+amr_ydim
-           do ix=1,1+amr_xdim
-              !
-              ! Find the cell connecting to the vertex in this
-              ! octant
-              !
-              if(amr_tree_present) then
-                 !
-                 ! If there is an AMR tree, then it is easy
-                 !
-                 if(associated(amr_vertex_cells(ix,iy,iz,ivt)%link)) then
-                    ray_index = amr_vertex_cells(ix,iy,iz,ivt)%link%leafindex
-                 else
-                    ray_index = 0
-                 endif
-              else
-                 !
-                 ! If the grid is regular, then we must do some more work
-                 !
-                 if(amr_xdim.eq.1) then
-                    amrray_ix_curr = ixx+ix-2
-                 else
-                    amrray_ix_curr = 1
-                 endif
-                 if(amr_ydim.eq.1) then
-                    amrray_iy_curr = iyy+iy-2
-                 else
-                    amrray_iy_curr = 1
-                 endif
-                 if(amr_zdim.eq.1) then
-                    amrray_iz_curr = izz+iz-2
-                 else
-                    amrray_iz_curr = 1
-                 endif
-                 !
-                 ! Special treatment if phi is cyclic
-                 !
-                 if(amr_cyclic_xyz(3)) then
-                    if(amrray_iz_curr.lt.1) amrray_iz_curr=amr_grid_nz
-                    if(amrray_iz_curr.gt.amr_grid_nz) amrray_iz_curr=1
-                 endif
-                 !
-                 ! Special treatment of theta if near the midplane
-                 !
-                 if(amrray_iy_curr.gt.amr_grid_ny) then
-                    if(amrray_mirror_equator) then
-                       amrray_iy_curr = amr_grid_ny
-                    endif
-                 endif
-                 !
-                 ! For the rest simply check if we are on the grid or not
-                 !
-                 if((amrray_ix_curr.ge.1).and.(amrray_ix_curr.le.amr_grid_nx).and. &
-                    (amrray_iy_curr.ge.1).and.(amrray_iy_curr.le.amr_grid_ny).and. &
-                    (amrray_iz_curr.ge.1).and.(amrray_iz_curr.le.amr_grid_nz)) then
-                    ray_index = amrray_ix_curr+((amrray_iy_curr-1)+(amrray_iz_curr-1)*amr_grid_ny)*amr_grid_nx
-                 else
-                    ray_index =  0
-                 endif
-              endif
-              if(ray_index.gt.0) then
-                 if(inclstokes) then
-                    snu(1:4) = snu(1:4) + sources_cell_snu(ray_index,1:4)
-                 else
-                    snu(1) = snu(1) + sources_cell_snu(ray_index,1)
-                 endif
-                 anu = anu + sources_cell_anu(ray_index)
-                 if(sources_catch_doppler_line) then
-                    dpl = dpl + sources_cell_doppler(ray_index)
-                    if(allocated(lines_microturb)) trb = trb + lines_microturb(ray_index)
-                    tmp = tmp + gastemp(ray_index)
-                    do icnt=1,sources_vertex_lines_nractivetot
-                       nup(icnt)   = nup(icnt)   + sources_cell_line_nup(icnt,ray_index)
-                       ndown(icnt) = ndown(icnt) + sources_cell_line_ndown(icnt,ray_index)
-                    enddo
-                 endif
-                 cnt = cnt + 1
-              endif
-           enddo
-        enddo
-     enddo
-     if(cnt.ge.1) then
-        snu(1:4) = snu(1:4) / cnt
-        anu = anu / cnt
-        if(sources_catch_doppler_line) then
-           dpl     = dpl / cnt
-           trb     = trb / cnt
-           tmp     = tmp / cnt
-           nup   = nup / cnt
-           ndown = ndown / cnt
-        endif
-     endif
-     if(inclstokes) then
-        sources_vertex_snu(ivt,1:4) = snu(1:4)
-     else
-        sources_vertex_snu(ivt,1) = snu(1)
-     endif
-     sources_vertex_anu(ivt) = anu
-     if(sources_catch_doppler_line) then
-        sources_vertex_doppler(ivt) = dpl
-        sources_vertex_turb(ivt)    = trb
-        sources_vertex_temp(ivt)    = tmp
-        do icnt=1,sources_vertex_lines_nractivetot
-           sources_vertex_line_nup(icnt,ivt)   = nup(icnt)
-           sources_vertex_line_ndown(icnt,ivt) = ndown(icnt)
-        enddo
-     endif
-  enddo
+  !$OMP PARALLEL
+  call sources_vertex_fill_corners()
+  !$OMP END PARALLEL
   !
-  deallocate(src,alp)
-  if(allocated(nup)) deallocate(nup,ndown)
+contains
+  subroutine sources_vertex_fill_cells()
+    implicit none
+    integer :: icell,ridx,ixx,iyy,izz,icnt
+    double precision :: r,theta,phi
+    double precision, allocatable :: src(:,:),alp(:)
+    double precision, allocatable :: nup(:),ndown(:)
+    type(amr_branch), pointer :: b
+    !
+    allocate(src(1:sources_nrfreq,1:4))
+    allocate(alp(1:sources_nrfreq))
+    if(sources_catch_doppler_line) then
+       allocate(nup(1:nact))
+       allocate(ndown(1:nact))
+    endif
+    !
+    ray_cart_dirx = dirx
+    ray_cart_diry = diry
+    ray_cart_dirz = dirz
+    !
+    !$OMP DO SCHEDULE(guided)
+    do icell=1,nrcells
+       !
+       ! Find the position of the cell
+       !
+       if(amr_tree_present) then
+          ridx      = cellindex(icell)
+          ray_index = ridx
+          b => amr_index_to_leaf(ridx)%link
+          if(.not.associated(b)) stop 3130
+          ray_cart_x = amr_finegrid_xc(b%ixyzf(1),1,b%level)
+          ray_cart_y = amr_finegrid_xc(b%ixyzf(2),2,b%level)
+          ray_cart_z = amr_finegrid_xc(b%ixyzf(3),3,b%level)
+       else
+          ridx      = icell
+          ray_index = ridx
+          call amr_regular_get_ixyz(ridx,ixx,iyy,izz)
+          ray_cart_x = amr_finegrid_xc(ixx,1,0)
+          ray_cart_y = amr_finegrid_xc(iyy,2,0)
+          ray_cart_z = amr_finegrid_xc(izz,3,0)
+       endif
+       !
+       ! If spherical coordinates, then convert to cartesian
+       ! BUGFIX: 06.03.2015-2
+       !
+       if((igrid_coord.ge.100).and.(igrid_coord.lt.200)) then
+          r          = ray_cart_x
+          theta      = ray_cart_y
+          phi        = ray_cart_z
+          ray_cart_x = r*sin(theta)*cos(phi)
+          ray_cart_y = r*sin(theta)*sin(phi)
+          ray_cart_z = r*cos(theta)
+       endif
+       !
+       ! Copy also to prev
+       !
+       ray_prev_x = ray_cart_x
+       ray_prev_y = ray_cart_y
+       ray_prev_z = ray_cart_z
+       !
+       ! Compute the j_nu and alpha_nu, as well as (if requested)
+       ! the line level populations and other line-related stuff.
+       !
+       call sources_get_src_alp(inu,inu,sources_nrfreq,src,alp,inclstokes)
+       !
+       ! Fill the anu and jnu
+       !
+       sources_cell_anu(ridx) = alp(inu)
+       if(inclstokes) then
+          if(sources_interpol_jnu) then
+             sources_cell_snu(ridx,1:4) = src(inu,1:4)*alp(inu)
+          else
+             sources_cell_snu(ridx,1:4) = src(inu,1:4)
+          endif
+       else
+          if(sources_interpol_jnu) then
+             sources_cell_snu(ridx,1) = src(inu,1)*alp(inu)
+          else
+             sources_cell_snu(ridx,1) = src(inu,1)
+          endif
+       endif
+       !
+       ! If sources_catch_doppler_line option is set, then fill the line stuff
+       !
+       if(sources_catch_doppler_line) then
+          sources_cell_doppler(ridx) = lines_ray_doppler(1)
+          call lines_get_active_nup_ndown(nact,nup,ndown)
+          do icnt=1,nact
+             sources_cell_line_nup(icnt,ridx)   = nup(icnt)
+             sources_cell_line_ndown(icnt,ridx) = ndown(icnt)
+          enddo
+       endif
+    enddo
+    !$OMP END DO
+    !
+    deallocate(src,alp)
+    if(allocated(nup)) deallocate(nup,ndown)
+  end subroutine sources_vertex_fill_cells
   !
+  subroutine sources_vertex_fill_corners()
+    implicit none
+    integer :: ivt,ix,iy,iz,ixx,iyy,izz,jx,jy,jz,idx_cell,cnt,icnt
+    double precision :: snu(1:4),anu,dpl,trb,tmp,inv_cnt
+    double precision, allocatable :: nup(:),ndown(:)
+    !
+    if(sources_catch_doppler_line) then
+       allocate(nup(1:nact))
+       allocate(ndown(1:nact))
+    endif
+    !
+    !$OMP DO SCHEDULE(guided)
+    do ivt=1,amr_nr_vertices
+       snu(1:4)=0.d0
+       anu=0.d0
+       cnt=0
+       if(sources_catch_doppler_line) then
+          dpl        = 0.d0
+          trb        = 0.d0
+          tmp        = 0.d0
+          nup(:)     = 0.d0
+          ndown(:)   = 0.d0
+       endif
+       if(.not.amr_tree_present) then
+          call amr_regular_get_vertex_ixyz(ivt,ixx,iyy,izz)
+       endif
+       do iz=1,1+amr_zdim
+          do iy=1,1+amr_ydim
+             do ix=1,1+amr_xdim
+                !
+                ! Find the cell connecting to the vertex in this octant
+                !
+                if(amr_tree_present) then
+                   if(associated(amr_vertex_cells(ix,iy,iz,ivt)%link)) then
+                      idx_cell = amr_vertex_cells(ix,iy,iz,ivt)%link%leafindex
+                   else
+                      idx_cell = 0
+                   endif
+                else
+                   if(amr_xdim.eq.1) then
+                      jx = ixx+ix-2
+                   else
+                      jx = 1
+                   endif
+                   if(amr_ydim.eq.1) then
+                      jy = iyy+iy-2
+                   else
+                      jy = 1
+                   endif
+                   if(amr_zdim.eq.1) then
+                      jz = izz+iz-2
+                   else
+                      jz = 1
+                   endif
+                   !
+                   ! Special treatment if phi is cyclic
+                   !
+                   if(amr_cyclic_xyz(3)) then
+                      if(jz.lt.1) jz=amr_grid_nz
+                      if(jz.gt.amr_grid_nz) jz=1
+                   endif
+                   !
+                   ! Special treatment of theta if near the midplane
+                   !
+                   if(jy.gt.amr_grid_ny) then
+                      if(amrray_mirror_equator) then
+                         jy = amr_grid_ny
+                      endif
+                   endif
+                   !
+                   ! For the rest simply check if we are on the grid or not
+                   !
+                   if((jx.ge.1).and.(jx.le.amr_grid_nx).and. &
+                      (jy.ge.1).and.(jy.le.amr_grid_ny).and. &
+                      (jz.ge.1).and.(jz.le.amr_grid_nz)) then
+                      idx_cell = jx+((jy-1)+(jz-1)*amr_grid_ny)*amr_grid_nx
+                   else
+                      idx_cell = 0
+                   endif
+                endif
+                if(idx_cell.gt.0) then
+                   if(inclstokes) then
+                      snu(1:4) = snu(1:4) + sources_cell_snu(idx_cell,1:4)
+                   else
+                      snu(1) = snu(1) + sources_cell_snu(idx_cell,1)
+                   endif
+                   anu = anu + sources_cell_anu(idx_cell)
+                   if(sources_catch_doppler_line) then
+                      dpl = dpl + sources_cell_doppler(idx_cell)
+                      if(allocated(lines_microturb)) trb = trb + lines_microturb(idx_cell)
+                      tmp = tmp + gastemp(idx_cell)
+                      do icnt=1,nact
+                         nup(icnt)   = nup(icnt)   + sources_cell_line_nup(icnt,idx_cell)
+                         ndown(icnt) = ndown(icnt) + sources_cell_line_ndown(icnt,idx_cell)
+                      enddo
+                   endif
+                   cnt = cnt + 1
+                endif
+             enddo
+          enddo
+       enddo
+       if(cnt.ge.1) then
+          inv_cnt = 1.d0 / cnt
+          if(inclstokes) then
+             snu(1:4) = snu(1:4) * inv_cnt
+          else
+             snu(1) = snu(1) * inv_cnt
+          endif
+          anu = anu * inv_cnt
+          if(sources_catch_doppler_line) then
+             dpl = dpl * inv_cnt
+             trb = trb * inv_cnt
+             tmp = tmp * inv_cnt
+             do icnt=1,nact
+                nup(icnt)   = nup(icnt)   * inv_cnt
+                ndown(icnt) = ndown(icnt) * inv_cnt
+             enddo
+          endif
+       endif
+       if(inclstokes) then
+          sources_vertex_snu(ivt,1:4) = snu(1:4)
+       else
+          sources_vertex_snu(ivt,1) = snu(1)
+       endif
+       sources_vertex_anu(ivt) = anu
+       if(sources_catch_doppler_line) then
+          sources_vertex_doppler(ivt) = dpl
+          sources_vertex_turb(ivt)    = trb
+          sources_vertex_temp(ivt)    = tmp
+          do icnt=1,nact
+             sources_vertex_line_nup(icnt,ivt)   = nup(icnt)
+             sources_vertex_line_ndown(icnt,ivt) = ndown(icnt)
+          enddo
+       endif
+    enddo
+    !$OMP END DO
+    !
+    if(allocated(nup)) deallocate(nup,ndown)
+  end subroutine sources_vertex_fill_corners
 end subroutine sources_compute_snualphanu_at_vertices
 
 
@@ -1499,40 +1558,51 @@ end subroutine sources_compute_snualphanu_at_vertices
 !       amrray_find_next_location_***() to determine on which cell 
 !       interface we are currently.
 !-------------------------------------------------------------------------
-subroutine sources_find_srcalp_interpol(x,y,z,snu,anu,inclstokes)
+subroutine sources_find_srcalp_interpol(x,y,z,snu,anu,inclstokes, &
+     ridx_in,ridx_next_in,icross_in,ix_in,iy_in,iz_in,is_cart_spher, &
+     dpl_out,trb_out,tmp_out,nact_in,nup_out,ndown_out)
   implicit none
-  double precision :: x,y,z,snu(1:4),anu
-  logical :: inclstokes
+  double precision, intent(in)  :: x,y,z
+  double precision, intent(out) :: snu(1:4),anu
+  logical, intent(in)           :: inclstokes
+  integer, intent(in)           :: ridx_in,ridx_next_in,icross_in
+  integer, intent(in)           :: ix_in,iy_in,iz_in
+  logical, intent(in)           :: is_cart_spher
+  double precision, intent(inout) :: dpl_out,trb_out,tmp_out
+  integer, intent(in)           :: nact_in
+  double precision, intent(inout) :: nup_out(1:nact_in),ndown_out(1:nact_in)
   integer :: index,icross,ivt00,ivt01,ivt10,ivt11
   integer :: ivt000,ivt001,ivt010,ivt011
   integer :: ivt100,ivt101,ivt110,ivt111
   type(amr_branch), pointer :: a
+  double precision :: cx,cy,cz,r2
   double precision :: epsx,epsx1,epsy,epsy1,epsz,epsz1
+  double precision :: epsa,epsa1,epsb,epsb1
+  double precision :: w00,w10,w01,w11
+  double precision :: w000,w010,w001,w011,w100,w110,w101,w111
   double precision :: x0,x1,y0,y1,z0,z1
-  integer :: ixx,iyy,izz,nnx,nny
+  integer :: ixx,iyy,izz,nnx,nny,icnt,iy_base,iz_base
   !
   ! Small computation
   !
   nnx = amr_grid_nx + amr_xdim
   nny = amr_grid_ny + amr_ydim
   !
-  ! Check which cell to use
+  ! Check which cell to use (zero THREADPRIVATE accesses)
   !
-  ! New 2017.03.18: Allow inside-cell point 
-  ! 
-  if(amrray_icross.gt.0) then
-     index = ray_index
-     icross = amrray_icross
-  elseif(amrray_icross.lt.0) then
-     index = ray_indexnext
-     icross = -amrray_icross
+  if(icross_in.gt.0) then
+     index  = ridx_in
+     icross = icross_in
+  elseif(icross_in.lt.0) then
+     index  = ridx_next_in
+     icross = -icross_in
   else
-     if(ray_index.le.0) then
+     if(ridx_in.le.0) then
         snu(1:4) = 0.d0
-        anu = 1d-99
+        anu      = 1d-99
         return
      else
-        index = ray_index
+        index  = ridx_in
         icross = 0
      endif
   endif
@@ -1544,65 +1614,87 @@ subroutine sources_find_srcalp_interpol(x,y,z,snu,anu,inclstokes)
      stop
   endif
   if(amr_tree_present) then
-     if(.not.associated(amr_index_to_leaf(index)%link)) then
+     a => amr_index_to_leaf(index)%link
+     if(.not.associated(a)) then
         write(stdo,*) 'ERROR in srcalp interpol: link to leaf not associated'
         stop
      endif
-  endif
-  !
-  ! Find the pointer to the cell
-  !
-  if(amr_tree_present) then
-     !
-     ! We have an AMR tree, so get the information from the tree
-     !
-     a => amr_index_to_leaf(index)%link
   else
-     call amr_regular_get_ixyz(index,ixx,iyy,izz)
+     if(ix_in.gt.0) then
+        ixx = ix_in
+        iyy = iy_in
+        izz = iz_in
+     else
+        call amr_regular_get_ixyz(index,ixx,iyy,izz)
+     endif
   endif
   !
-  ! Check out which interface
+  ! Face-selective coordinate transform for spherical grids:
+  ! compute ONLY the coordinates actually needed by the crossed face
+  ! (skips acos on theta-walls and skips atan on phi-walls, bit-for-bit identical
+  ! to amr_xyz_to_rthphi for the coordinates that are computed).
   !
-  select case(icross)
-  case(0)
-     !
-     ! Somewhere inside the cell. We have to do a trillinear interpolation
-     !
-     ! Find the vertex indices and the linear interpolation epsilons
-     !
+  if(is_cart_spher) then
+     cx = 0.d0; cy = 0.d0; cz = 0.d0
+     if((icross.eq.0).or.(icross.ge.3).or.(amr_ydim.eq.1)) then
+        r2 = x*x + y*y + z*z
+        cx = sqrt(r2)
+     endif
+     if((amr_ydim.eq.1).and.(icross.ne.3).and.(icross.ne.4)) then
+        if(z.eq.0.d0) then
+           cy = pihalf
+        else
+           cy = acos(z/(cx+1d-199))
+        endif
+     endif
+     if((amr_zdim.eq.1).and.(icross.ne.5).and.(icross.ne.6)) then
+        if(x.eq.0.d0) then
+           if(y.ge.0.d0) then
+              cz = pihalf
+           else
+              cz = 3.d0*pihalf
+           endif
+        else
+           cz = atan(y/x)
+           if(x.gt.0.d0) then
+              if(y.lt.0.d0) cz = cz + twopi
+           else
+              cz = cz + pi
+           endif
+        endif
+        if((cz.lt.0.d0).or.(cz.gt.twopi)) stop 1319
+     endif
+  else
+     cx = x; cy = y; cz = z
+  endif
+  !
+  ! Trilinear (icross == 0) vs unified bilinear face interpolation (icross == 1..6)
+  !
+  if(icross.eq.0) then
      if(amr_tree_present) then
-        !
-        ! The AMR tree is available, so get the information from there
-        !
         if(amr_xdim.eq.1) then
            x0 = amr_finegrid_xi(a%ixyzf(1),1,a%level)
            x1 = amr_finegrid_xi(a%ixyzf(1)+1,1,a%level)
-           epsx  = (x-x0)/(x1-x0)
-           epsx1 = 1.d0-epsx
+           epsx = (cx-x0)/(x1-x0); epsx1 = 1.d0-epsx
            if((epsx.lt.-1d-6).or.(epsx.gt.1.000001d0)) stop 2091
         else
-           epsx  = 0.d0
-           epsx1 = 1.d0
+           epsx = 0.d0; epsx1 = 1.d0
         endif
         if(amr_ydim.eq.1) then
            y0 = amr_finegrid_xi(a%ixyzf(2),2,a%level)
            y1 = amr_finegrid_xi(a%ixyzf(2)+1,2,a%level)
-           epsy  = (y-y0)/(y1-y0)
-           epsy1 = 1.d0-epsy
+           epsy = (cy-y0)/(y1-y0); epsy1 = 1.d0-epsy
            if((epsy.lt.-1d-6).or.(epsy.gt.1.000001d0)) stop 2091
         else
-           epsy  = 0.d0
-           epsy1 = 1.d0
+           epsy = 0.d0; epsy1 = 1.d0
         endif
         if(amr_zdim.eq.1) then
            z0 = amr_finegrid_xi(a%ixyzf(3),3,a%level)
            z1 = amr_finegrid_xi(a%ixyzf(3)+1,3,a%level)
-           epsz = (z-z0)/(z1-z0)
-           epsz1 = 1.d0-epsz
+           epsz = (cz-z0)/(z1-z0); epsz1 = 1.d0-epsz
            if((epsz.lt.-1d-6).or.(epsz.gt.1.000001d0)) stop 2092
         else
-           epsz  = 0.d0
-           epsz1 = 1.d0
+           epsz = 0.d0; epsz1 = 1.d0
         endif
         ivt000 = amr_cell_corners(1,1,1,index)
         ivt010 = amr_cell_corners(1,1+amr_ydim,1,index)
@@ -1613,647 +1705,249 @@ subroutine sources_find_srcalp_interpol(x,y,z,snu,anu,inclstokes)
         ivt101 = amr_cell_corners(1+amr_xdim,1,1+amr_zdim,index)
         ivt111 = amr_cell_corners(1+amr_xdim,1+amr_ydim,1+amr_zdim,index)
      else
-        !
-        ! Regular grid, so construct the information from ixx,iyy,izz
-        !
         if(amr_xdim.eq.1) then
-           x0 = amr_finegrid_xi(ixx,1,0)
-           x1 = amr_finegrid_xi(ixx+1,1,0)
-           epsx  = (x-x0)/(x1-x0)
-           epsx1 = 1.d0-epsx
+           x0 = amr_finegrid_xi(ixx,1,0); x1 = amr_finegrid_xi(ixx+1,1,0)
+           epsx = (cx-x0)/(x1-x0); epsx1 = 1.d0-epsx
            if((epsx.lt.-1d-6).or.(epsx.gt.1.000001d0)) stop 2091
         else
-           epsx  = 0.d0
-           epsx1 = 1.d0
+           epsx = 0.d0; epsx1 = 1.d0
         endif
         if(amr_ydim.eq.1) then
-           y0 = amr_finegrid_xi(iyy,2,0)
-           y1 = amr_finegrid_xi(iyy+1,2,0)
-           epsy  = (y-y0)/(y1-y0)
-           epsy1 = 1.d0-epsy
+           y0 = amr_finegrid_xi(iyy,2,0); y1 = amr_finegrid_xi(iyy+1,2,0)
+           epsy = (cy-y0)/(y1-y0); epsy1 = 1.d0-epsy
            if((epsy.lt.-1d-6).or.(epsy.gt.1.000001d0)) stop 2091
         else
-           epsy  = 0.d0
-           epsy1 = 1.d0
+           epsy = 0.d0; epsy1 = 1.d0
         endif
         if(amr_zdim.eq.1) then
-           z0 = amr_finegrid_xi(izz,3,0)
-           z1 = amr_finegrid_xi(izz+1,3,0)
-           epsz = (z-z0)/(z1-z0)
-           epsz1 = 1.d0-epsz
+           z0 = amr_finegrid_xi(izz,3,0); z1 = amr_finegrid_xi(izz+1,3,0)
+           epsz = (cz-z0)/(z1-z0); epsz1 = 1.d0-epsz
            if((epsz.lt.-1d-6).or.(epsz.gt.1.000001d0)) stop 2092
         else
-           epsz  = 0.d0
-           epsz1 = 1.d0
+           epsz = 0.d0; epsz1 = 1.d0
         endif
-        ivt000 = ixx+((iyy-1)+(izz-1)*nny)*nnx
-        ivt010 = ixx+((iyy-1+amr_ydim)+(izz-1)*nny)*nnx
-        ivt001 = ixx+((iyy-1)+(izz-1+amr_zdim)*nny)*nnx
-        ivt011 = ixx+((iyy-1+amr_ydim)+(izz-1+amr_zdim)*nny)*nnx
-        ivt100 = ixx+amr_xdim+((iyy-1)+(izz-1)*nny)*nnx
-        ivt110 = ixx+amr_xdim+((iyy-1+amr_ydim)+(izz-1)*nny)*nnx
-        ivt101 = ixx+amr_xdim+((iyy-1)+(izz-1+amr_zdim)*nny)*nnx
-        ivt111 = ixx+amr_xdim+((iyy-1+amr_ydim)+(izz-1+amr_zdim)*nny)*nnx
+        iy_base = iyy - 1
+        iz_base = izz - 1
+        ivt000 = ixx+(iy_base+iz_base*nny)*nnx
+        ivt010 = ixx+((iy_base+amr_ydim)+iz_base*nny)*nnx
+        ivt001 = ixx+(iy_base+(iz_base+amr_zdim)*nny)*nnx
+        ivt011 = ixx+((iy_base+amr_ydim)+(iz_base+amr_zdim)*nny)*nnx
+        ivt100 = ivt000 + amr_xdim
+        ivt110 = ivt010 + amr_xdim
+        ivt101 = ivt001 + amr_xdim
+        ivt111 = ivt011 + amr_xdim
      endif
-     !
-     ! Do the interpolations
-     !
+     w000 = epsx1*epsz1*epsy1; w010 = epsx1*epsz1*epsy
+     w001 = epsx1*epsz*epsy1;  w011 = epsx1*epsz*epsy
+     w100 = epsx*epsz1*epsy1;  w110 = epsx*epsz1*epsy
+     w101 = epsx*epsz*epsy1;   w111 = epsx*epsz*epsy
      if(inclstokes) then
-        snu(1:4) = epsx1*(epsz1*(epsy1*sources_vertex_snu(ivt000,1:4)+epsy*sources_vertex_snu(ivt010,1:4)) + &
-                          epsz*(epsy1*sources_vertex_snu(ivt001,1:4)+epsy*sources_vertex_snu(ivt011,1:4))) + &
-                   epsx*(epsz1*(epsy1*sources_vertex_snu(ivt100,1:4)+epsy*sources_vertex_snu(ivt110,1:4)) +  &
-                          epsz*(epsy1*sources_vertex_snu(ivt101,1:4)+epsy*sources_vertex_snu(ivt111,1:4)))
+        snu(1:4) = w000*sources_vertex_snu(ivt000,1:4) + w010*sources_vertex_snu(ivt010,1:4) + &
+                   w001*sources_vertex_snu(ivt001,1:4) + w011*sources_vertex_snu(ivt011,1:4) + &
+                   w100*sources_vertex_snu(ivt100,1:4) + w110*sources_vertex_snu(ivt110,1:4) + &
+                   w101*sources_vertex_snu(ivt101,1:4) + w111*sources_vertex_snu(ivt111,1:4)
      else
-        snu(1) = epsx1*(epsz1*(epsy1*sources_vertex_snu(ivt000,1)+epsy*sources_vertex_snu(ivt010,1)) + &
-                        epsz*(epsy1*sources_vertex_snu(ivt001,1)+epsy*sources_vertex_snu(ivt011,1))) + &
-                 epsx*(epsz1*(epsy1*sources_vertex_snu(ivt100,1)+epsy*sources_vertex_snu(ivt110,1)) + &
-                        epsz*(epsy1*sources_vertex_snu(ivt101,1)+epsy*sources_vertex_snu(ivt111,1))) 
-
+        snu(1) = w000*sources_vertex_snu(ivt000,1) + w010*sources_vertex_snu(ivt010,1) + &
+                 w001*sources_vertex_snu(ivt001,1) + w011*sources_vertex_snu(ivt011,1) + &
+                 w100*sources_vertex_snu(ivt100,1) + w110*sources_vertex_snu(ivt110,1) + &
+                 w101*sources_vertex_snu(ivt101,1) + w111*sources_vertex_snu(ivt111,1)
      endif
-     anu   = epsx1*(epsz1*(epsy1*sources_vertex_anu(ivt000)+epsy*sources_vertex_anu(ivt010)) + &
-                    epsz*(epsy1*sources_vertex_anu(ivt001)+epsy*sources_vertex_anu(ivt011))) + &
-             epsx*(epsz1*(epsy1*sources_vertex_anu(ivt100)+epsy*sources_vertex_anu(ivt110)) + &
-                   epsz*(epsy1*sources_vertex_anu(ivt101)+epsy*sources_vertex_anu(ivt111)))
+     anu = w000*sources_vertex_anu(ivt000) + w010*sources_vertex_anu(ivt010) + &
+           w001*sources_vertex_anu(ivt001) + w011*sources_vertex_anu(ivt011) + &
+           w100*sources_vertex_anu(ivt100) + w110*sources_vertex_anu(ivt110) + &
+           w101*sources_vertex_anu(ivt101) + w111*sources_vertex_anu(ivt111)
      if(sources_catch_doppler_line) then
-        sources_local_doppler_curr = &
-         epsx1*(epsz1*(epsy1*sources_vertex_doppler(ivt000)+epsy*sources_vertex_doppler(ivt010)) + &
-                epsz *(epsy1*sources_vertex_doppler(ivt001)+epsy*sources_vertex_doppler(ivt011)))+ &
-          epsx*(epsz1*(epsy1*sources_vertex_doppler(ivt100)+epsy*sources_vertex_doppler(ivt110)) + &
-                epsz *(epsy1*sources_vertex_doppler(ivt101)+epsy*sources_vertex_doppler(ivt111)))
-        sources_local_turb_curr = &
-         epsx1*(epsz1*(epsy1*sources_vertex_turb(ivt000)+epsy*sources_vertex_turb(ivt010)) + &
-                epsz *(epsy1*sources_vertex_turb(ivt001)+epsy*sources_vertex_turb(ivt011)))+ &
-          epsx*(epsz1*(epsy1*sources_vertex_turb(ivt100)+epsy*sources_vertex_turb(ivt110)) + &
-                epsz *(epsy1*sources_vertex_turb(ivt101)+epsy*sources_vertex_turb(ivt111)))
-        sources_local_temp_curr = &
-         epsx1*(epsz1*(epsy1*sources_vertex_temp(ivt000)+epsy*sources_vertex_temp(ivt010)) + &
-                epsz *(epsy1*sources_vertex_temp(ivt001)+epsy*sources_vertex_temp(ivt011)))+ &
-          epsx*(epsz1*(epsy1*sources_vertex_temp(ivt100)+epsy*sources_vertex_temp(ivt110)) + &
-                epsz *(epsy1*sources_vertex_temp(ivt101)+epsy*sources_vertex_temp(ivt111)))
-        sources_local_line_nup_curr(:) = &
-         epsx1*(epsz1*(epsy1*sources_vertex_line_nup(:,ivt000)+epsy*sources_vertex_line_nup(:,ivt010)) + &
-                epsz *(epsy1*sources_vertex_line_nup(:,ivt001)+epsy*sources_vertex_line_nup(:,ivt011)))+ &
-          epsx*(epsz1*(epsy1*sources_vertex_line_nup(:,ivt100)+epsy*sources_vertex_line_nup(:,ivt110)) + &
-                epsz *(epsy1*sources_vertex_line_nup(:,ivt101)+epsy*sources_vertex_line_nup(:,ivt111)))
-        sources_local_line_ndown_curr(:) = &
-         epsx1*(epsz1*(epsy1*sources_vertex_line_ndown(:,ivt000)+epsy*sources_vertex_line_ndown(:,ivt010)) + &
-                epsz *(epsy1*sources_vertex_line_ndown(:,ivt001)+epsy*sources_vertex_line_ndown(:,ivt011)))+ &
-          epsx*(epsz1*(epsy1*sources_vertex_line_ndown(:,ivt100)+epsy*sources_vertex_line_ndown(:,ivt110)) + &
-                epsz *(epsy1*sources_vertex_line_ndown(:,ivt101)+epsy*sources_vertex_line_ndown(:,ivt111)))
+        dpl_out = w000*sources_vertex_doppler(ivt000) + w010*sources_vertex_doppler(ivt010) + &
+                  w001*sources_vertex_doppler(ivt001) + w011*sources_vertex_doppler(ivt011) + &
+                  w100*sources_vertex_doppler(ivt100) + w110*sources_vertex_doppler(ivt110) + &
+                  w101*sources_vertex_doppler(ivt101) + w111*sources_vertex_doppler(ivt111)
+        trb_out = w000*sources_vertex_turb(ivt000) + w010*sources_vertex_turb(ivt010) + &
+                  w001*sources_vertex_turb(ivt001) + w011*sources_vertex_turb(ivt011) + &
+                  w100*sources_vertex_turb(ivt100) + w110*sources_vertex_turb(ivt110) + &
+                  w101*sources_vertex_turb(ivt101) + w111*sources_vertex_turb(ivt111)
+        tmp_out = w000*sources_vertex_temp(ivt000) + w010*sources_vertex_temp(ivt010) + &
+                  w001*sources_vertex_temp(ivt001) + w011*sources_vertex_temp(ivt011) + &
+                  w100*sources_vertex_temp(ivt100) + w110*sources_vertex_temp(ivt110) + &
+                  w101*sources_vertex_temp(ivt101) + w111*sources_vertex_temp(ivt111)
+        do icnt=1,nact_in
+           nup_out(icnt) = w000*sources_vertex_line_nup(icnt,ivt000) + w010*sources_vertex_line_nup(icnt,ivt010) + &
+                           w001*sources_vertex_line_nup(icnt,ivt001) + w011*sources_vertex_line_nup(icnt,ivt011) + &
+                           w100*sources_vertex_line_nup(icnt,ivt100) + w110*sources_vertex_line_nup(icnt,ivt110) + &
+                           w101*sources_vertex_line_nup(icnt,ivt101) + w111*sources_vertex_line_nup(icnt,ivt111)
+           ndown_out(icnt) = w000*sources_vertex_line_ndown(icnt,ivt000) + w010*sources_vertex_line_ndown(icnt,ivt010) + &
+                             w001*sources_vertex_line_ndown(icnt,ivt001) + w011*sources_vertex_line_ndown(icnt,ivt011) + &
+                             w100*sources_vertex_line_ndown(icnt,ivt100) + w110*sources_vertex_line_ndown(icnt,ivt110) + &
+                             w101*sources_vertex_line_ndown(icnt,ivt101) + w111*sources_vertex_line_ndown(icnt,ivt111)
+        enddo
      endif
-  case(1)
-     !
-     ! Left x-wall...
-     !
-     ! Find the vertex indices and the linear interpolation epsilons
-     !
+     return
+  endif
+  !
+  ! Cell face crossing (icross = 1..6): find 4 corner vertices and (epsa, epsb)
+  !
+  select case(icross)
+  case(1,2)
      if(amr_tree_present) then
-        !
-        ! The AMR tree is available, so get the information from there
-        !
         if(amr_ydim.eq.1) then
            y0 = amr_finegrid_xi(a%ixyzf(2),2,a%level)
            y1 = amr_finegrid_xi(a%ixyzf(2)+1,2,a%level)
-           epsy  = (y-y0)/(y1-y0)
-           epsy1 = 1.d0-epsy
-           if((epsy.lt.-1d-6).or.(epsy.gt.1.000001d0)) stop 2091
+           epsa = (cy-y0)/(y1-y0); epsa1 = 1.d0-epsa
+           if((epsa.lt.-1d-6).or.(epsa.gt.1.000001d0)) stop 2091
         else
-           epsy  = 0.d0
-           epsy1 = 1.d0
+           epsa = 0.d0; epsa1 = 1.d0
         endif
         if(amr_zdim.eq.1) then
            z0 = amr_finegrid_xi(a%ixyzf(3),3,a%level)
            z1 = amr_finegrid_xi(a%ixyzf(3)+1,3,a%level)
-           epsz = (z-z0)/(z1-z0)
-           epsz1 = 1.d0-epsz
-           if((epsz.lt.-1d-6).or.(epsz.gt.1.000001d0)) stop 2092
+           epsb = (cz-z0)/(z1-z0); epsb1 = 1.d0-epsb
+           if((epsb.lt.-1d-6).or.(epsb.gt.1.000001d0)) stop 2092
         else
-           epsz  = 0.d0
-           epsz1 = 1.d0
+           epsb = 0.d0; epsb1 = 1.d0
         endif
-        ivt00 = amr_cell_corners(1,1,1,index)
-        ivt10 = amr_cell_corners(1,1+amr_ydim,1,index)
-        ivt01 = amr_cell_corners(1,1,1+amr_zdim,index)
-        ivt11 = amr_cell_corners(1,1+amr_ydim,1+amr_zdim,index)
+        ivt00 = amr_cell_corners(icross,1,1,index)
+        ivt10 = amr_cell_corners(icross,1+amr_ydim,1,index)
+        ivt01 = amr_cell_corners(icross,1,1+amr_zdim,index)
+        ivt11 = amr_cell_corners(icross,1+amr_ydim,1+amr_zdim,index)
      else
-        !
-        ! Regular grid, so construct the information from ixx,iyy,izz
-        !
         if(amr_ydim.eq.1) then
-           y0 = amr_finegrid_xi(iyy,2,0)
-           y1 = amr_finegrid_xi(iyy+1,2,0)
-           epsy  = (y-y0)/(y1-y0)
-           epsy1 = 1.d0-epsy
-           if((epsy.lt.-1d-6).or.(epsy.gt.1.000001d0)) stop 2091
+           y0 = amr_finegrid_xi(iyy,2,0); y1 = amr_finegrid_xi(iyy+1,2,0)
+           epsa = (cy-y0)/(y1-y0); epsa1 = 1.d0-epsa
+           if((epsa.lt.-1d-6).or.(epsa.gt.1.000001d0)) stop 2091
         else
-           epsy  = 0.d0
-           epsy1 = 1.d0
+           epsa = 0.d0; epsa1 = 1.d0
         endif
         if(amr_zdim.eq.1) then
-           z0 = amr_finegrid_xi(izz,3,0)
-           z1 = amr_finegrid_xi(izz+1,3,0)
-           epsz = (z-z0)/(z1-z0)
-           epsz1 = 1.d0-epsz
-           if((epsz.lt.-1d-6).or.(epsz.gt.1.000001d0)) stop 2092
+           z0 = amr_finegrid_xi(izz,3,0); z1 = amr_finegrid_xi(izz+1,3,0)
+           epsb = (cz-z0)/(z1-z0); epsb1 = 1.d0-epsb
+           if((epsb.lt.-1d-6).or.(epsb.gt.1.000001d0)) stop 2092
         else
-           epsz  = 0.d0
-           epsz1 = 1.d0
+           epsb = 0.d0; epsb1 = 1.d0
         endif
-        ivt00 = ixx+((iyy-1)+(izz-1)*nny)*nnx
-        ivt10 = ixx+((iyy-1+amr_ydim)+(izz-1)*nny)*nnx
-        ivt01 = ixx+((iyy-1)+(izz-1+amr_zdim)*nny)*nnx
-        ivt11 = ixx+((iyy-1+amr_ydim)+(izz-1+amr_zdim)*nny)*nnx
+        iy_base = iyy - 1; iz_base = izz - 1
+        ivt00 = ixx + (icross-1)*amr_xdim + (iy_base + iz_base*nny)*nnx
+        ivt10 = ivt00 + amr_ydim*nnx
+        ivt01 = ivt00 + amr_zdim*nny*nnx
+        ivt11 = ivt10 + amr_zdim*nny*nnx
      endif
-     !
-     ! Do the interpolations
-     !
-     if(inclstokes) then
-        snu(1:4) = epsz1*(epsy1*sources_vertex_snu(ivt00,1:4)+epsy*sources_vertex_snu(ivt10,1:4)) + &
-                    epsz*(epsy1*sources_vertex_snu(ivt01,1:4)+epsy*sources_vertex_snu(ivt11,1:4))
-     else
-        snu(1) = epsz1*(epsy1*sources_vertex_snu(ivt00,1)+epsy*sources_vertex_snu(ivt10,1)) + &
-                  epsz*(epsy1*sources_vertex_snu(ivt01,1)+epsy*sources_vertex_snu(ivt11,1))
-     endif
-     anu   = epsz1*(epsy1*sources_vertex_anu(ivt00)+epsy*sources_vertex_anu(ivt10)) + &
-              epsz*(epsy1*sources_vertex_anu(ivt01)+epsy*sources_vertex_anu(ivt11))
-     if(sources_catch_doppler_line) then
-        sources_local_doppler_curr = &
-             epsz1*(epsy1*sources_vertex_doppler(ivt00)+epsy*sources_vertex_doppler(ivt10)) + &
-             epsz *(epsy1*sources_vertex_doppler(ivt01)+epsy*sources_vertex_doppler(ivt11))
-        sources_local_turb_curr = &
-             epsz1*(epsy1*sources_vertex_turb(ivt00)+epsy*sources_vertex_turb(ivt10)) + &
-             epsz *(epsy1*sources_vertex_turb(ivt01)+epsy*sources_vertex_turb(ivt11))
-        sources_local_temp_curr = &
-             epsz1*(epsy1*sources_vertex_temp(ivt00)+epsy*sources_vertex_temp(ivt10)) + &
-             epsz *(epsy1*sources_vertex_temp(ivt01)+epsy*sources_vertex_temp(ivt11))
-        sources_local_line_nup_curr(:) = &
-             epsz1*(epsy1*sources_vertex_line_nup(:,ivt00)+epsy*sources_vertex_line_nup(:,ivt10)) + &
-             epsz *(epsy1*sources_vertex_line_nup(:,ivt01)+epsy*sources_vertex_line_nup(:,ivt11))
-        sources_local_line_ndown_curr(:) = &
-             epsz1*(epsy1*sources_vertex_line_ndown(:,ivt00)+epsy*sources_vertex_line_ndown(:,ivt10)) + &
-             epsz *(epsy1*sources_vertex_line_ndown(:,ivt01)+epsy*sources_vertex_line_ndown(:,ivt11))
-     endif
-  case(2)
-     !
-     ! Right x-wall...
-     !
-     ! Find the vertex indices and the linear interpolation epsilons
-     !
+  case(3,4)
      if(amr_tree_present) then
-        !
-        ! The AMR tree is available, so get the information from there
-        !
-        if(amr_ydim.eq.1) then
-           y0 = amr_finegrid_xi(a%ixyzf(2),2,a%level)
-           y1 = amr_finegrid_xi(a%ixyzf(2)+1,2,a%level)
-           epsy  = (y-y0)/(y1-y0)
-           epsy1 = 1.d0-epsy
-           if((epsy.lt.-1d-6).or.(epsy.gt.1.000001d0)) stop 2091
+        if(amr_xdim.eq.1) then
+           x0 = amr_finegrid_xi(a%ixyzf(1),1,a%level)
+           x1 = amr_finegrid_xi(a%ixyzf(1)+1,1,a%level)
+           epsa = (cx-x0)/(x1-x0); epsa1 = 1.d0-epsa
+           if((epsa.lt.-1d-6).or.(epsa.gt.1.000001d0)) stop 2091
         else
-           epsy  = 0.d0
-           epsy1 = 1.d0
+           epsa = 0.d0; epsa1 = 1.d0
         endif
         if(amr_zdim.eq.1) then
            z0 = amr_finegrid_xi(a%ixyzf(3),3,a%level)
            z1 = amr_finegrid_xi(a%ixyzf(3)+1,3,a%level)
-           epsz = (z-z0)/(z1-z0)
-           epsz1 = 1.d0-epsz
-           if((epsz.lt.-1d-6).or.(epsz.gt.1.000001d0)) stop 2092
+           epsb = (cz-z0)/(z1-z0); epsb1 = 1.d0-epsb
+           if((epsb.lt.-1d-6).or.(epsb.gt.1.000001d0)) stop 2092
         else
-           epsz  = 0.d0
-           epsz1 = 1.d0
+           epsb = 0.d0; epsb1 = 1.d0
         endif
-        ivt00 = amr_cell_corners(2,1,1,index)
-        ivt10 = amr_cell_corners(2,1+amr_ydim,1,index)
-        ivt01 = amr_cell_corners(2,1,1+amr_zdim,index)
-        ivt11 = amr_cell_corners(2,1+amr_ydim,1+amr_zdim,index)
+        ivt00 = amr_cell_corners(1,icross-2,1,index)
+        ivt10 = amr_cell_corners(1+amr_xdim,icross-2,1,index)
+        ivt01 = amr_cell_corners(1,icross-2,1+amr_zdim,index)
+        ivt11 = amr_cell_corners(1+amr_xdim,icross-2,1+amr_zdim,index)
      else
-        !
-        ! Regular grid, so construct the information from ixx,iyy,izz
-        !
-        if(amr_ydim.eq.1) then
-           y0 = amr_finegrid_xi(iyy,2,0)
-           y1 = amr_finegrid_xi(iyy+1,2,0)
-           epsy  = (y-y0)/(y1-y0)
-           epsy1 = 1.d0-epsy
-           if((epsy.lt.-1d-6).or.(epsy.gt.1.000001d0)) stop 2091
+        if(amr_xdim.eq.1) then
+           x0 = amr_finegrid_xi(ixx,1,0); x1 = amr_finegrid_xi(ixx+1,1,0)
+           epsa = (cx-x0)/(x1-x0); epsa1 = 1.d0-epsa
+           if((epsa.lt.-1d-6).or.(epsa.gt.1.000001d0)) stop 2091
         else
-           epsy  = 0.d0
-           epsy1 = 1.d0
+           epsa = 0.d0; epsa1 = 1.d0
         endif
         if(amr_zdim.eq.1) then
-           z0 = amr_finegrid_xi(izz,3,0)
-           z1 = amr_finegrid_xi(izz+1,3,0)
-           epsz = (z-z0)/(z1-z0)
-           epsz1 = 1.d0-epsz
-           if((epsz.lt.-1d-6).or.(epsz.gt.1.000001d0)) stop 2092
+           z0 = amr_finegrid_xi(izz,3,0); z1 = amr_finegrid_xi(izz+1,3,0)
+           epsb = (cz-z0)/(z1-z0); epsb1 = 1.d0-epsb
+           if((epsb.lt.-1d-6).or.(epsb.gt.1.000001d0)) stop 2092
         else
-           epsz  = 0.d0
-           epsz1 = 1.d0
+           epsb = 0.d0; epsb1 = 1.d0
         endif
-        ivt00 = ixx+amr_xdim+((iyy-1)+(izz-1)*nny)*nnx
-        ivt10 = ixx+amr_xdim+((iyy-1+amr_ydim)+(izz-1)*nny)*nnx
-        ivt01 = ixx+amr_xdim+((iyy-1)+(izz-1+amr_zdim)*nny)*nnx
-        ivt11 = ixx+amr_xdim+((iyy-1+amr_ydim)+(izz-1+amr_zdim)*nny)*nnx
+        iy_base = (iyy - 1) + (icross-3)*amr_ydim; iz_base = izz - 1
+        ivt00 = ixx + (iy_base + iz_base*nny)*nnx
+        ivt10 = ivt00 + amr_xdim
+        ivt01 = ivt00 + amr_zdim*nny*nnx
+        ivt11 = ivt10 + amr_zdim*nny*nnx
      endif
-     !
-     ! Do the interpolations
-     !
-     if(inclstokes) then
-        snu(1:4) = epsz1*(epsy1*sources_vertex_snu(ivt00,1:4)+epsy*sources_vertex_snu(ivt10,1:4)) + &
-                    epsz*(epsy1*sources_vertex_snu(ivt01,1:4)+epsy*sources_vertex_snu(ivt11,1:4))
-     else
-        snu(1) = epsz1*(epsy1*sources_vertex_snu(ivt00,1)+epsy*sources_vertex_snu(ivt10,1)) + &
-                  epsz*(epsy1*sources_vertex_snu(ivt01,1)+epsy*sources_vertex_snu(ivt11,1))
-     endif
-     anu   = epsz1*(epsy1*sources_vertex_anu(ivt00)+epsy*sources_vertex_anu(ivt10)) + &
-              epsz*(epsy1*sources_vertex_anu(ivt01)+epsy*sources_vertex_anu(ivt11))
-     if(sources_catch_doppler_line) then
-        sources_local_doppler_curr = &
-             epsz1*(epsy1*sources_vertex_doppler(ivt00)+epsy*sources_vertex_doppler(ivt10)) + &
-             epsz *(epsy1*sources_vertex_doppler(ivt01)+epsy*sources_vertex_doppler(ivt11))
-        sources_local_turb_curr = &
-             epsz1*(epsy1*sources_vertex_turb(ivt00)+epsy*sources_vertex_turb(ivt10)) + &
-             epsz *(epsy1*sources_vertex_turb(ivt01)+epsy*sources_vertex_turb(ivt11))
-        sources_local_temp_curr = &
-             epsz1*(epsy1*sources_vertex_temp(ivt00)+epsy*sources_vertex_temp(ivt10)) + &
-             epsz *(epsy1*sources_vertex_temp(ivt01)+epsy*sources_vertex_temp(ivt11))
-        sources_local_line_nup_curr(:) = &
-             epsz1*(epsy1*sources_vertex_line_nup(:,ivt00)+epsy*sources_vertex_line_nup(:,ivt10)) + &
-             epsz *(epsy1*sources_vertex_line_nup(:,ivt01)+epsy*sources_vertex_line_nup(:,ivt11))
-        sources_local_line_ndown_curr(:) = &
-             epsz1*(epsy1*sources_vertex_line_ndown(:,ivt00)+epsy*sources_vertex_line_ndown(:,ivt10)) + &
-             epsz *(epsy1*sources_vertex_line_ndown(:,ivt01)+epsy*sources_vertex_line_ndown(:,ivt11))
-     endif
-  case(3)
-     !
-     ! Left y-wall...
-     !
-     ! Find the vertex indices and the linear interpolation epsilons
-     !
+  case(5,6)
      if(amr_tree_present) then
-        !
-        ! The AMR tree is available, so get the information from there
-        !
         if(amr_xdim.eq.1) then
            x0 = amr_finegrid_xi(a%ixyzf(1),1,a%level)
            x1 = amr_finegrid_xi(a%ixyzf(1)+1,1,a%level)
-           epsx  = (x-x0)/(x1-x0)
-           epsx1 = 1.d0-epsx
-           if((epsx.lt.-1d-6).or.(epsx.gt.1.000001d0)) stop 2091
+           epsa = (cx-x0)/(x1-x0); epsa1 = 1.d0-epsa
+           if((epsa.lt.-1d-6).or.(epsa.gt.1.000001d0)) stop 2091
         else
-           epsx  = 0.d0
-           epsx1 = 1.d0
-        endif
-        if(amr_zdim.eq.1) then
-           z0 = amr_finegrid_xi(a%ixyzf(3),3,a%level)
-           z1 = amr_finegrid_xi(a%ixyzf(3)+1,3,a%level)
-           epsz = (z-z0)/(z1-z0)
-           epsz1 = 1.d0-epsz
-           if((epsz.lt.-1d-6).or.(epsz.gt.1.000001d0)) stop 2092
-        else
-           epsz  = 0.d0
-           epsz1 = 1.d0
-        endif
-        ivt00 = amr_cell_corners(1,1,1,index)
-        ivt10 = amr_cell_corners(1+amr_xdim,1,1,index)
-        ivt01 = amr_cell_corners(1,1,1+amr_zdim,index)
-        ivt11 = amr_cell_corners(1+amr_xdim,1,1+amr_zdim,index)
-     else
-        !
-        ! Regular grid, so construct the information from ixx,iyy,izz
-        !
-        if(amr_xdim.eq.1) then
-           x0 = amr_finegrid_xi(ixx,1,0)
-           x1 = amr_finegrid_xi(ixx+1,1,0)
-           epsx  = (x-x0)/(x1-x0)
-           epsx1 = 1.d0-epsx
-           if((epsx.lt.-1d-6).or.(epsx.gt.1.000001d0)) stop 2091
-        else
-           epsx  = 0.d0
-           epsx1 = 1.d0
-        endif
-        if(amr_zdim.eq.1) then
-           z0 = amr_finegrid_xi(izz,3,0)
-           z1 = amr_finegrid_xi(izz+1,3,0)
-           epsz = (z-z0)/(z1-z0)
-           epsz1 = 1.d0-epsz
-           if((epsz.lt.-1d-6).or.(epsz.gt.1.000001d0)) stop 2092
-        else
-           epsz  = 0.d0
-           epsz1 = 1.d0
-        endif
-        ivt00 = ixx+((iyy-1)+(izz-1)*nny)*nnx
-        ivt10 = ixx+amr_xdim+((iyy-1)+(izz-1)*nny)*nnx
-        ivt01 = ixx+((iyy-1)+(izz-1+amr_zdim)*nny)*nnx
-        ivt11 = ixx+amr_xdim+((iyy-1)+(izz-1+amr_zdim)*nny)*nnx
-     endif
-     !
-     ! Do the interpolations
-     !
-     if(inclstokes) then
-        snu(1:4) = epsz1*(epsx1*sources_vertex_snu(ivt00,1:4)+epsx*sources_vertex_snu(ivt10,1:4)) + &
-                    epsz*(epsx1*sources_vertex_snu(ivt01,1:4)+epsx*sources_vertex_snu(ivt11,1:4))
-     else
-        snu(1) = epsz1*(epsx1*sources_vertex_snu(ivt00,1)+epsx*sources_vertex_snu(ivt10,1)) + &
-                  epsz*(epsx1*sources_vertex_snu(ivt01,1)+epsx*sources_vertex_snu(ivt11,1))
-     endif
-     anu   = epsz1*(epsx1*sources_vertex_anu(ivt00)+epsx*sources_vertex_anu(ivt10)) + &
-              epsz*(epsx1*sources_vertex_anu(ivt01)+epsx*sources_vertex_anu(ivt11))
-     if(sources_catch_doppler_line) then
-        sources_local_doppler_curr = &
-             epsz1*(epsx1*sources_vertex_doppler(ivt00)+epsx*sources_vertex_doppler(ivt10)) + &
-             epsz *(epsx1*sources_vertex_doppler(ivt01)+epsx*sources_vertex_doppler(ivt11))
-        sources_local_turb_curr = &
-             epsz1*(epsx1*sources_vertex_turb(ivt00)+epsx*sources_vertex_turb(ivt10)) + &
-             epsz *(epsx1*sources_vertex_turb(ivt01)+epsx*sources_vertex_turb(ivt11))
-        sources_local_temp_curr = &
-             epsz1*(epsx1*sources_vertex_temp(ivt00)+epsx*sources_vertex_temp(ivt10)) + &
-             epsz *(epsx1*sources_vertex_temp(ivt01)+epsx*sources_vertex_temp(ivt11))
-        sources_local_line_nup_curr(:) = &
-             epsz1*(epsx1*sources_vertex_line_nup(:,ivt00)+epsx*sources_vertex_line_nup(:,ivt10)) + &
-             epsz *(epsx1*sources_vertex_line_nup(:,ivt01)+epsx*sources_vertex_line_nup(:,ivt11))
-        sources_local_line_ndown_curr(:) = &
-             epsz1*(epsx1*sources_vertex_line_ndown(:,ivt00)+epsx*sources_vertex_line_ndown(:,ivt10)) + &
-             epsz *(epsx1*sources_vertex_line_ndown(:,ivt01)+epsx*sources_vertex_line_ndown(:,ivt11))
-     endif
-  case(4)
-     !
-     ! Right y-wall...
-     !
-     ! Find the vertex indices and the linear interpolation epsilons
-     !
-     if(amr_tree_present) then
-        !
-        ! The AMR tree is available, so get the information from there
-        !
-        if(amr_xdim.eq.1) then
-           x0 = amr_finegrid_xi(a%ixyzf(1),1,a%level)
-           x1 = amr_finegrid_xi(a%ixyzf(1)+1,1,a%level)
-           epsx  = (x-x0)/(x1-x0)
-           epsx1 = 1.d0-epsx
-           if((epsx.lt.-1d-6).or.(epsx.gt.1.000001d0)) stop 2091
-        else
-           epsx  = 0.d0
-           epsx1 = 1.d0
-        endif
-        if(amr_zdim.eq.1) then
-           z0 = amr_finegrid_xi(a%ixyzf(3),3,a%level)
-           z1 = amr_finegrid_xi(a%ixyzf(3)+1,3,a%level)
-           epsz = (z-z0)/(z1-z0)
-           epsz1 = 1.d0-epsz
-           if((epsz.lt.-1d-6).or.(epsz.gt.1.000001d0)) stop 2092
-        else
-           epsz  = 0.d0
-           epsz1 = 1.d0
-        endif
-        ivt00 = amr_cell_corners(1,2,1,index)
-        ivt10 = amr_cell_corners(1+amr_xdim,2,1,index)
-        ivt01 = amr_cell_corners(1,2,1+amr_zdim,index)
-        ivt11 = amr_cell_corners(1+amr_xdim,2,1+amr_zdim,index)
-     else
-        !
-        ! Regular grid, so construct the information from ixx,iyy,izz
-        !
-        if(amr_xdim.eq.1) then
-           x0 = amr_finegrid_xi(ixx,1,0)
-           x1 = amr_finegrid_xi(ixx+1,1,0)
-           epsx  = (x-x0)/(x1-x0)
-           epsx1 = 1.d0-epsx
-           if((epsx.lt.-1d-6).or.(epsx.gt.1.000001d0)) stop 2091
-        else
-           epsx  = 0.d0
-           epsx1 = 1.d0
-        endif
-        if(amr_zdim.eq.1) then
-           z0 = amr_finegrid_xi(izz,3,0)
-           z1 = amr_finegrid_xi(izz+1,3,0)
-           epsz = (z-z0)/(z1-z0)
-           epsz1 = 1.d0-epsz
-           if((epsz.lt.-1d-6).or.(epsz.gt.1.000001d0)) stop 2092
-        else
-           epsz  = 0.d0
-           epsz1 = 1.d0
-        endif
-        ivt00 = ixx+((iyy-1+amr_ydim)+(izz-1)*nny)*nnx
-        ivt10 = ixx+amr_xdim+((iyy-1+amr_ydim)+(izz-1)*nny)*nnx
-        ivt01 = ixx+((iyy-1+amr_ydim)+(izz-1+amr_zdim)*nny)*nnx
-        ivt11 = ixx+amr_xdim+((iyy-1+amr_ydim)+(izz-1+amr_zdim)*nny)*nnx
-     endif
-     !
-     ! Do the interpolations
-     !
-     if(inclstokes) then
-        snu(1:4) = epsz1*(epsx1*sources_vertex_snu(ivt00,1:4)+epsx*sources_vertex_snu(ivt10,1:4)) + &
-                    epsz*(epsx1*sources_vertex_snu(ivt01,1:4)+epsx*sources_vertex_snu(ivt11,1:4))
-     else
-        snu(1) = epsz1*(epsx1*sources_vertex_snu(ivt00,1)+epsx*sources_vertex_snu(ivt10,1)) + &
-                  epsz*(epsx1*sources_vertex_snu(ivt01,1)+epsx*sources_vertex_snu(ivt11,1))
-     endif
-     anu   = epsz1*(epsx1*sources_vertex_anu(ivt00)+epsx*sources_vertex_anu(ivt10)) + &
-              epsz*(epsx1*sources_vertex_anu(ivt01)+epsx*sources_vertex_anu(ivt11))
-     if(sources_catch_doppler_line) then
-        sources_local_doppler_curr = &
-             epsz1*(epsx1*sources_vertex_doppler(ivt00)+epsx*sources_vertex_doppler(ivt10)) + &
-             epsz *(epsx1*sources_vertex_doppler(ivt01)+epsx*sources_vertex_doppler(ivt11))
-        sources_local_turb_curr = &
-             epsz1*(epsx1*sources_vertex_turb(ivt00)+epsx*sources_vertex_turb(ivt10)) + &
-             epsz *(epsx1*sources_vertex_turb(ivt01)+epsx*sources_vertex_turb(ivt11))
-        sources_local_temp_curr = &
-             epsz1*(epsx1*sources_vertex_temp(ivt00)+epsx*sources_vertex_temp(ivt10)) + &
-             epsz *(epsx1*sources_vertex_temp(ivt01)+epsx*sources_vertex_temp(ivt11))
-        sources_local_line_nup_curr(:) = &
-             epsz1*(epsx1*sources_vertex_line_nup(:,ivt00)+epsx*sources_vertex_line_nup(:,ivt10)) + &
-             epsz *(epsx1*sources_vertex_line_nup(:,ivt01)+epsx*sources_vertex_line_nup(:,ivt11))
-        sources_local_line_ndown_curr(:) = &
-             epsz1*(epsx1*sources_vertex_line_ndown(:,ivt00)+epsx*sources_vertex_line_ndown(:,ivt10)) + &
-             epsz *(epsx1*sources_vertex_line_ndown(:,ivt01)+epsx*sources_vertex_line_ndown(:,ivt11))
-     endif
-  case(5)
-     !
-     ! Left z-wall...
-     !
-     ! Find the vertex indices and the linear interpolation epsilons
-     !
-     if(amr_tree_present) then
-        !
-        ! The AMR tree is available, so get the information from there
-        !
-        if(amr_xdim.eq.1) then
-           x0 = amr_finegrid_xi(a%ixyzf(1),1,a%level)
-           x1 = amr_finegrid_xi(a%ixyzf(1)+1,1,a%level)
-           epsx  = (x-x0)/(x1-x0)
-           epsx1 = 1.d0-epsx
-           if((epsx.lt.-1d-6).or.(epsx.gt.1.000001d0)) stop 2091
-        else
-           epsx  = 0.d0
-           epsx1 = 1.d0
+           epsa = 0.d0; epsa1 = 1.d0
         endif
         if(amr_ydim.eq.1) then
            y0 = amr_finegrid_xi(a%ixyzf(2),2,a%level)
            y1 = amr_finegrid_xi(a%ixyzf(2)+1,2,a%level)
-           epsy = (y-y0)/(y1-y0)
-           epsy1 = 1.d0-epsy
-           if((epsy.lt.-1d-6).or.(epsy.gt.1.000001d0)) stop 2092
+           epsb = (cy-y0)/(y1-y0); epsb1 = 1.d0-epsb
+           if((epsb.lt.-1d-6).or.(epsb.gt.1.000001d0)) stop 2092
         else
-           epsy  = 0.d0
-           epsy1 = 1.d0
+           epsb = 0.d0; epsb1 = 1.d0
         endif
-        ivt00 = amr_cell_corners(1,1,1,index)
-        ivt10 = amr_cell_corners(1+amr_xdim,1,1,index)
-        ivt01 = amr_cell_corners(1,1+amr_ydim,1,index)
-        ivt11 = amr_cell_corners(1+amr_xdim,1+amr_ydim,1,index)
+        ivt00 = amr_cell_corners(1,1,icross-4,index)
+        ivt10 = amr_cell_corners(1+amr_xdim,1,icross-4,index)
+        ivt01 = amr_cell_corners(1,1+amr_ydim,icross-4,index)
+        ivt11 = amr_cell_corners(1+amr_xdim,1+amr_ydim,icross-4,index)
      else
-        !
-        ! Regular grid, so construct the information from ixx,iyy,izz
-        !
         if(amr_xdim.eq.1) then
-           x0 = amr_finegrid_xi(ixx,1,0)
-           x1 = amr_finegrid_xi(ixx+1,1,0)
-           epsx  = (x-x0)/(x1-x0)
-           epsx1 = 1.d0-epsx
-           if((epsx.lt.-1d-6).or.(epsx.gt.1.000001d0)) stop 2091
+           x0 = amr_finegrid_xi(ixx,1,0); x1 = amr_finegrid_xi(ixx+1,1,0)
+           epsa = (cx-x0)/(x1-x0); epsa1 = 1.d0-epsa
+           if((epsa.lt.-1d-6).or.(epsa.gt.1.000001d0)) stop 2091
         else
-           epsx  = 0.d0
-           epsx1 = 1.d0
+           epsa = 0.d0; epsa1 = 1.d0
         endif
         if(amr_ydim.eq.1) then
-           y0 = amr_finegrid_xi(iyy,2,0)
-           y1 = amr_finegrid_xi(iyy+1,2,0)
-           epsy = (y-y0)/(y1-y0)
-           epsy1 = 1.d0-epsy
-           if((epsy.lt.-1d-6).or.(epsy.gt.1.000001d0)) stop 2092
+           y0 = amr_finegrid_xi(iyy,2,0); y1 = amr_finegrid_xi(iyy+1,2,0)
+           epsb = (cy-y0)/(y1-y0); epsb1 = 1.d0-epsb
+           if((epsb.lt.-1d-6).or.(epsb.gt.1.000001d0)) stop 2092
         else
-           epsy  = 0.d0
-           epsy1 = 1.d0
+           epsb = 0.d0; epsb1 = 1.d0
         endif
-        ivt00 = ixx+((iyy-1)+(izz-1)*nny)*nnx
-        ivt10 = ixx+amr_xdim+((iyy-1)+(izz-1)*nny)*nnx
-        ivt01 = ixx+((iyy-1+amr_ydim)+(izz-1)*nny)*nnx
-        ivt11 = ixx+amr_xdim+((iyy-1+amr_ydim)+(izz-1)*nny)*nnx
+        iy_base = iyy - 1; iz_base = (izz - 1) + (icross-5)*amr_zdim
+        ivt00 = ixx + (iy_base + iz_base*nny)*nnx
+        ivt10 = ivt00 + amr_xdim
+        ivt01 = ivt00 + amr_ydim*nnx
+        ivt11 = ivt10 + amr_ydim*nnx
      endif
-     !
-     ! Do the interpolations
-     !
-     if(inclstokes) then
-        snu(1:4) = epsy1*(epsx1*sources_vertex_snu(ivt00,1:4)+epsx*sources_vertex_snu(ivt10,1:4)) + &
-                    epsy*(epsx1*sources_vertex_snu(ivt01,1:4)+epsx*sources_vertex_snu(ivt11,1:4))
-     else
-        snu(1) = epsy1*(epsx1*sources_vertex_snu(ivt00,1)+epsx*sources_vertex_snu(ivt10,1)) + &
-                  epsy*(epsx1*sources_vertex_snu(ivt01,1)+epsx*sources_vertex_snu(ivt11,1))
-     endif
-     anu   = epsy1*(epsx1*sources_vertex_anu(ivt00)+epsx*sources_vertex_anu(ivt10)) + &
-              epsy*(epsx1*sources_vertex_anu(ivt01)+epsx*sources_vertex_anu(ivt11))
-     if(sources_catch_doppler_line) then
-        sources_local_doppler_curr = &
-             epsy1*(epsx1*sources_vertex_doppler(ivt00)+epsx*sources_vertex_doppler(ivt10)) + &
-             epsy *(epsx1*sources_vertex_doppler(ivt01)+epsx*sources_vertex_doppler(ivt11))
-        sources_local_turb_curr = &
-             epsy1*(epsx1*sources_vertex_turb(ivt00)+epsx*sources_vertex_turb(ivt10)) + &
-             epsy *(epsx1*sources_vertex_turb(ivt01)+epsx*sources_vertex_turb(ivt11))
-        sources_local_temp_curr = &
-             epsy1*(epsx1*sources_vertex_temp(ivt00)+epsx*sources_vertex_temp(ivt10)) + &
-             epsy *(epsx1*sources_vertex_temp(ivt01)+epsx*sources_vertex_temp(ivt11))
-        sources_local_line_nup_curr(:) = &
-             epsy1*(epsx1*sources_vertex_line_nup(:,ivt00)+epsx*sources_vertex_line_nup(:,ivt10)) + &
-             epsy *(epsx1*sources_vertex_line_nup(:,ivt01)+epsx*sources_vertex_line_nup(:,ivt11))
-        sources_local_line_ndown_curr(:) = &
-             epsy1*(epsx1*sources_vertex_line_ndown(:,ivt00)+epsx*sources_vertex_line_ndown(:,ivt10)) + &
-             epsy *(epsx1*sources_vertex_line_ndown(:,ivt01)+epsx*sources_vertex_line_ndown(:,ivt11))
-     endif
-  case(6)
-     !
-     ! Right z-wall...
-     !
-     ! Find the vertex indices and the linear interpolation epsilons
-     !
-     if(amr_tree_present) then
-        !
-        ! The AMR tree is available, so get the information from there
-        !
-        if(amr_xdim.eq.1) then
-           x0 = amr_finegrid_xi(a%ixyzf(1),1,a%level)
-           x1 = amr_finegrid_xi(a%ixyzf(1)+1,1,a%level)
-           epsx  = (x-x0)/(x1-x0)
-           epsx1 = 1.d0-epsx
-           if((epsx.lt.-1d-6).or.(epsx.gt.1.000001d0)) stop 2091
-        else
-           epsx  = 0.d0
-           epsx1 = 1.d0
-        endif
-        if(amr_ydim.eq.1) then
-           y0 = amr_finegrid_xi(a%ixyzf(2),2,a%level)
-           y1 = amr_finegrid_xi(a%ixyzf(2)+1,2,a%level)
-           epsy = (y-y0)/(y1-y0)
-           epsy1 = 1.d0-epsy
-           if((epsy.lt.-1d-6).or.(epsy.gt.1.000001d0)) stop 2092
-        else
-           epsy  = 0.d0
-           epsy1 = 1.d0
-        endif
-        ivt00 = amr_cell_corners(1,1,2,index)
-        ivt10 = amr_cell_corners(1+amr_xdim,1,2,index)
-        ivt01 = amr_cell_corners(1,1+amr_ydim,2,index)
-        ivt11 = amr_cell_corners(1+amr_xdim,1+amr_ydim,2,index)
-     else
-        !
-        ! Regular grid, so construct the information from ixx,iyy,izz
-        !
-        if(amr_xdim.eq.1) then
-           x0 = amr_finegrid_xi(ixx,1,0)
-           x1 = amr_finegrid_xi(ixx+1,1,0)
-           epsx  = (x-x0)/(x1-x0)
-           epsx1 = 1.d0-epsx
-           if((epsx.lt.-1d-6).or.(epsx.gt.1.000001d0)) stop 2091
-        else
-           epsx  = 0.d0
-           epsx1 = 1.d0
-        endif
-        if(amr_ydim.eq.1) then
-           y0 = amr_finegrid_xi(iyy,2,0)
-           y1 = amr_finegrid_xi(iyy+1,2,0)
-           epsy = (y-y0)/(y1-y0)
-           epsy1 = 1.d0-epsy
-           if((epsy.lt.-1d-6).or.(epsy.gt.1.000001d0)) stop 2092
-        else
-           epsy  = 0.d0
-           epsy1 = 1.d0
-        endif
-        ivt00 = ixx+((iyy-1)+(izz-1+amr_zdim)*nny)*nnx
-        ivt10 = ixx+amr_xdim+((iyy-1)+(izz-1+amr_zdim)*nny)*nnx
-        ivt01 = ixx+((iyy-1+amr_ydim)+(izz-1+amr_zdim)*nny)*nnx
-        ivt11 = ixx+amr_xdim+((iyy-1+amr_ydim)+(izz-1+amr_zdim)*nny)*nnx
-     endif
-     !
-     ! Do the interpolations
-     !
-     if(inclstokes) then
-        snu(1:4) = epsy1*(epsx1*sources_vertex_snu(ivt00,1:4)+epsx*sources_vertex_snu(ivt10,1:4)) + &
-                    epsy*(epsx1*sources_vertex_snu(ivt01,1:4)+epsx*sources_vertex_snu(ivt11,1:4))
-     else
-        snu(1) = epsy1*(epsx1*sources_vertex_snu(ivt00,1)+epsx*sources_vertex_snu(ivt10,1)) + &
-                  epsy*(epsx1*sources_vertex_snu(ivt01,1)+epsx*sources_vertex_snu(ivt11,1))
-     endif
-     anu   = epsy1*(epsx1*sources_vertex_anu(ivt00)+epsx*sources_vertex_anu(ivt10)) + &
-              epsy*(epsx1*sources_vertex_anu(ivt01)+epsx*sources_vertex_anu(ivt11))
-     if(sources_catch_doppler_line) then
-        sources_local_doppler_curr = &
-             epsy1*(epsx1*sources_vertex_doppler(ivt00)+epsx*sources_vertex_doppler(ivt10)) + &
-             epsy *(epsx1*sources_vertex_doppler(ivt01)+epsx*sources_vertex_doppler(ivt11))
-        sources_local_turb_curr = &
-             epsy1*(epsx1*sources_vertex_turb(ivt00)+epsx*sources_vertex_turb(ivt10)) + &
-             epsy *(epsx1*sources_vertex_turb(ivt01)+epsx*sources_vertex_turb(ivt11))
-        sources_local_temp_curr = &
-             epsy1*(epsx1*sources_vertex_temp(ivt00)+epsx*sources_vertex_temp(ivt10)) + &
-             epsy *(epsx1*sources_vertex_temp(ivt01)+epsx*sources_vertex_temp(ivt11))
-        sources_local_line_nup_curr(:) = &
-             epsy1*(epsx1*sources_vertex_line_nup(:,ivt00)+epsx*sources_vertex_line_nup(:,ivt10)) + &
-             epsy *(epsx1*sources_vertex_line_nup(:,ivt01)+epsx*sources_vertex_line_nup(:,ivt11))
-        sources_local_line_ndown_curr(:) = &
-             epsy1*(epsx1*sources_vertex_line_ndown(:,ivt00)+epsx*sources_vertex_line_ndown(:,ivt10)) + &
-             epsy *(epsx1*sources_vertex_line_ndown(:,ivt01)+epsx*sources_vertex_line_ndown(:,ivt11))
-     endif
+  case default
+     return
   end select
+  !
+  ! Single bilinear weight calculation reused across all interpolated fields
+  !
+  w00 = epsb1 * epsa1
+  w10 = epsb1 * epsa
+  w01 = epsb  * epsa1
+  w11 = epsb  * epsa
+  if(inclstokes) then
+     snu(1:4) = w00*sources_vertex_snu(ivt00,1:4) + w10*sources_vertex_snu(ivt10,1:4) + &
+                w01*sources_vertex_snu(ivt01,1:4) + w11*sources_vertex_snu(ivt11,1:4)
+  else
+     snu(1) = w00*sources_vertex_snu(ivt00,1) + w10*sources_vertex_snu(ivt10,1) + &
+              w01*sources_vertex_snu(ivt01,1) + w11*sources_vertex_snu(ivt11,1)
+  endif
+  anu = w00*sources_vertex_anu(ivt00) + w10*sources_vertex_anu(ivt10) + &
+        w01*sources_vertex_anu(ivt01) + w11*sources_vertex_anu(ivt11)
+  if(sources_catch_doppler_line) then
+     dpl_out = w00*sources_vertex_doppler(ivt00) + w10*sources_vertex_doppler(ivt10) + &
+               w01*sources_vertex_doppler(ivt01) + w11*sources_vertex_doppler(ivt11)
+     trb_out = w00*sources_vertex_turb(ivt00) + w10*sources_vertex_turb(ivt10) + &
+               w01*sources_vertex_turb(ivt01) + w11*sources_vertex_turb(ivt11)
+     tmp_out = w00*sources_vertex_temp(ivt00) + w10*sources_vertex_temp(ivt10) + &
+               w01*sources_vertex_temp(ivt01) + w11*sources_vertex_temp(ivt11)
+     do icnt=1,nact_in
+        nup_out(icnt)   = w00*sources_vertex_line_nup(icnt,ivt00) + w10*sources_vertex_line_nup(icnt,ivt10) + &
+                          w01*sources_vertex_line_nup(icnt,ivt01) + w11*sources_vertex_line_nup(icnt,ivt11)
+        ndown_out(icnt) = w00*sources_vertex_line_ndown(icnt,ivt00) + w10*sources_vertex_line_ndown(icnt,ivt10) + &
+                          w01*sources_vertex_line_ndown(icnt,ivt01) + w11*sources_vertex_line_ndown(icnt,ivt11)
+     enddo
+  endif
 end subroutine sources_find_srcalp_interpol
 
 

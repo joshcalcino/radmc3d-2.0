@@ -243,6 +243,18 @@ integer, allocatable :: active_levels_subsetindex(:,:)
 integer, allocatable :: active_nrlevels(:)
 integer, allocatable :: active_dummy(:)
 !
+! Precomputed per-channel active-line constants for Doppler-catching substeps
+!
+double precision, allocatable :: lines_dc_2k_umass(:)
+double precision, allocatable :: lines_dc_sqrt_2k_umass_c(:)
+double precision, allocatable :: lines_dc_nu0(:)
+double precision, allocatable :: lines_dc_cc_inv_nu0(:)
+double precision, allocatable :: lines_dc_phi_pref(:)
+double precision, allocatable :: lines_dc_jpref(:)
+double precision, allocatable :: lines_dc_bdu_pref(:)
+double precision, allocatable :: lines_dc_bud_pref(:)
+integer, allocatable :: lines_dc_spec_start(:),lines_dc_spec_end(:)
+!
 ! The variable lines_profile sets the line profile function
 ! that should be used. The default (lines_profile = 0) selects
 ! a Gaussian function. If a Voigt function (lines_profile = 1)
@@ -332,6 +344,16 @@ subroutine lines_cleanup()
   if(allocated(active_levels_subsetindex)) deallocate(active_levels_subsetindex)
   if(allocated(active_nrlevels)) deallocate(active_nrlevels)
   if(allocated(active_dummy)) deallocate(active_dummy)
+  if(allocated(lines_dc_2k_umass)) deallocate(lines_dc_2k_umass)
+  if(allocated(lines_dc_sqrt_2k_umass_c)) deallocate(lines_dc_sqrt_2k_umass_c)
+  if(allocated(lines_dc_nu0)) deallocate(lines_dc_nu0)
+  if(allocated(lines_dc_cc_inv_nu0)) deallocate(lines_dc_cc_inv_nu0)
+  if(allocated(lines_dc_phi_pref)) deallocate(lines_dc_phi_pref)
+  if(allocated(lines_dc_jpref)) deallocate(lines_dc_jpref)
+  if(allocated(lines_dc_bdu_pref)) deallocate(lines_dc_bdu_pref)
+  if(allocated(lines_dc_bud_pref)) deallocate(lines_dc_bud_pref)
+  if(allocated(lines_dc_spec_start)) deallocate(lines_dc_spec_start)
+  if(allocated(lines_dc_spec_end)) deallocate(lines_dc_spec_end)
   lines_maxnrlevels = 0
   lines_maxnrlines  = 0
   lines_partition_ntempmax=0
@@ -2576,7 +2598,7 @@ end subroutine read_partition_function
 subroutine lines_compute_ltepop(ispec,nlev,gast,nrdens,levelpop)
   implicit none
   integer :: nlev,ispec,itemp,ilevel
-  double precision :: levelpop(1:nlev),gast,eps,pfunc,dendivk,nrdens,dummy
+  double precision :: levelpop(1:nlev),gast,eps,pfunc,dendivk,nrdens,dummy,inv_gast,e1
   !
   ! Check
   !
@@ -2584,9 +2606,14 @@ subroutine lines_compute_ltepop(ispec,nlev,gast,nrdens,levelpop)
      write(stdo,*) 'INTERNAL ERROR in lines_compute_ltepop()'
      stop
   endif
+  if(nrdens.eq.0.d0) then
+     levelpop(1:nlev) = 0.d0
+     return
+  endif
   !
   ! Find the location of the current temperature in the partition function table
   !
+  itemp = 0
   call hunt(lines_partition_temperature(:,ispec),               &
             lines_partition_ntemp(ispec),gast,itemp)
   if(itemp.ge.lines_partition_ntemp(ispec)) then
@@ -2617,12 +2644,12 @@ subroutine lines_compute_ltepop(ispec,nlev,gast,nrdens,levelpop)
   ! Now construct all the populations according to LTE
   ! Note that c*h/k=1.4387519 in CGS units.
   !
-  dummy = nrdens / pfunc
+  dummy    = nrdens / pfunc
+  inv_gast = 1.d0 / gast
+  e1       = lines_level_energy_cminv(1,ispec)
   do ilevel=1,nlev
-     dendivk = 1.4387519 *                               &
-             ( lines_level_energy_cminv(ilevel,ispec)    &
-             - lines_level_energy_cminv(1,ispec) )
-     levelpop(ilevel) = dummy * exp(-dendivk/gast) *     &
+     dendivk = 1.4387519 * ( lines_level_energy_cminv(ilevel,ispec) - e1 )
+     levelpop(ilevel) = dummy * exp(-dendivk*inv_gast) *     &
              lines_level_gdeg(ilevel,ispec)
   enddo
   !
@@ -2650,16 +2677,23 @@ end subroutine lines_compute_ltepop
 subroutine lines_compute_ltepop_subset(nlevtot,nlev,ilevsubset,    &
                                 ispec,gast,nrdens,levelpop)
   implicit none
-  integer :: nlevtot,nlev,ispec,itemp,ilevel
+  integer :: nlevtot,nlev,ispec,itemp,ilevel,ilv
   integer :: ilevsubset(1:nlev)
-  double precision :: levelpop(1:nlevtot),gast,eps,pfunc,dendivk,nrdens,dummy
+  double precision :: levelpop(1:nlevtot),gast,eps,pfunc,dendivk,nrdens,dummy,inv_gast,e1
   !
   ! If no levels are selected, then return 
   !
   if(nlev.eq.0) return
+  if(nrdens.eq.0.d0) then
+     do ilevel=1,nlev
+        levelpop(ilevsubset(ilevel)) = 0.d0
+     enddo
+     return
+  endif
   !
   ! Find the location of the current temperature in the partition function table
   !
+  itemp = 0
   call hunt(lines_partition_temperature(:,ispec),               &
             lines_partition_ntemp(ispec),gast,itemp)
   if(itemp.ge.lines_partition_ntemp(ispec)) then
@@ -2690,13 +2724,13 @@ subroutine lines_compute_ltepop_subset(nlevtot,nlev,ilevsubset,    &
   ! Now construct all the populations according to LTE
   ! Note that c*h/k=1.4387519 in CGS units.
   !
-  dummy = nrdens / pfunc
+  dummy    = nrdens / pfunc
+  inv_gast = 1.d0 / gast
+  e1       = lines_level_energy_cminv(1,ispec)
   do ilevel=1,nlev
-     dendivk = 1.4387519 *                                           &
-             ( lines_level_energy_cminv(ilevsubset(ilevel),ispec)    &
-             - lines_level_energy_cminv(1,ispec) )
-     levelpop(ilevsubset(ilevel)) = dummy * exp(-dendivk/gast) *  &
-             lines_level_gdeg(ilevsubset(ilevel),ispec)
+     ilv     = ilevsubset(ilevel)
+     dendivk = 1.4387519 * ( lines_level_energy_cminv(ilv,ispec) - e1 )
+     levelpop(ilv) = dummy * exp(-dendivk*inv_gast) * lines_level_gdeg(ilv,ispec)
   enddo
   !
 end subroutine lines_compute_ltepop_subset
@@ -6119,11 +6153,14 @@ end subroutine lines_automatic_subset_selection
 !----------------------------------------------------------------------------
 subroutine lines_serial_addto_jnu_alpnu(nrfreq,inu0,inu1,freq,src,alp)
   implicit none
-  integer :: inu,iline,ilinesub,ierr,ispec,nrfreq,inu0,inu1,itemp
+  integer :: inu,iline,ilinesub,ierr,ispec,nrfreq,inu0,inu1,itemp,iup,idown
   doubleprecision :: src(1:nrfreq),alp(1:nrfreq),freq(1:nrfreq)
   doubleprecision :: dummy,nup,ndown,eps
   doubleprecision :: bdu,bud,gratio,a,dnu,phi
-  doubleprecision :: dum,alpha,x,y
+  doubleprecision :: dum,alpha,x,x2,y,ex
+  doubleprecision :: temp_loc,turb_loc,doppler_loc,lorentz_loc
+  doubleprecision :: nu0,nu0_shift,aud,phi_prefac,j_base,alp_raw,alp_base
+  doubleprecision :: psum_local(max(1,lines_nr_species))
   doubleprecision :: const1,const2
   parameter(const1=hh/(4*pi))
   parameter(const2=cc*cc/(2*hh))
@@ -6140,6 +6177,17 @@ subroutine lines_serial_addto_jnu_alpnu(nrfreq,inu0,inu1,freq,src,alp)
      endif
   endif
   !
+  ! Copy ray cell state into local scalars once
+  !
+  temp_loc    = lines_ray_temp(1)
+  turb_loc    = lines_ray_turb(1)
+  doppler_loc = lines_ray_doppler(1)
+  if(lines_profile.eq.1) then
+     lorentz_loc = lines_ray_lorentz_delta(1)
+  else
+     lorentz_loc = 0.d0
+  endif
+  !
   ! If there are molecules for which linelists are specified instead
   ! of full molecular data, then we must compute the partition sum
   ! for each of these molecules here.
@@ -6147,23 +6195,19 @@ subroutine lines_serial_addto_jnu_alpnu(nrfreq,inu0,inu1,freq,src,alp)
   if(allocated(lines_linelist_eup)) then
      do ispec=1,lines_nr_species
         if(.not.lines_species_fullmolec(ispec)) then
-           !
-           ! Find the location of the current temperature in the partition function table
-           !
+           itemp = 0
            call hunt(lines_partition_temperature(:,ispec),               &
-                     lines_partition_ntemp(ispec),lines_ray_temp(1),itemp)
+                     lines_partition_ntemp(ispec),temp_loc,itemp)
            if(itemp.ge.lines_partition_ntemp(ispec)) then
               write(stdo,*) 'ERROR: Temperature out of range of partition function '
-              write(stdo,*) '       for ispec=',ispec,' Temperature = ',lines_ray_temp(1)
-              !write(stdo,*) '       Smallest temperature in table = ',   &
-              !     lines_partition_temperature(1,ispec)
+              write(stdo,*) '       for ispec=',ispec,' Temperature = ',temp_loc
               write(stdo,*) '       Largest temperature in table = ',   &
                    lines_partition_temperature(lines_partition_ntemp(ispec),ispec)
               stop
            endif
            if(itemp.ge.1) then
-              eps = (lines_ray_temp(1)-lines_partition_temperature(itemp,ispec)) / &
-                    (lines_partition_temperature(itemp+1,ispec)-                   &
+              eps = (temp_loc-lines_partition_temperature(itemp,ispec)) / &
+                    (lines_partition_temperature(itemp+1,ispec)-          &
                      lines_partition_temperature(itemp,ispec))
            else
               itemp = 1
@@ -6171,137 +6215,100 @@ subroutine lines_serial_addto_jnu_alpnu(nrfreq,inu0,inu1,freq,src,alp)
               lines_pfunc_outofrange = .true.
            endif
            if((eps.lt.0.).or.(eps.gt.1.)) stop 7729
-           !
-           ! Construct the partition function by linear interpolation in the table
-           !
-           lines_psum_local(ispec) =                              &
+           psum_local(ispec) =                                    &
                 (1-eps)*lines_partition_function(itemp,ispec) +   &
                     eps*lines_partition_function(itemp+1,ispec)
         endif
      enddo
   endif
   !
-  ! Now loop over frequency
+  ! Loop over species and active lines OUTSIDE frequency channels so line widths,
+  ! populations, Einstein B coefficients, and shifted line centers are computed
+  ! once per cell rather than once per velocity channel.
+  !
+  do ispec=1,lines_nr_species
+     if(active_nrlines(ispec).le.0) cycle
+     a = sqrt(turb_loc*turb_loc + 2.d0*kk*temp_loc/lines_umass(ispec))
+     do ilinesub=1,active_nrlines(ispec)
+        iline = active_lines(ilinesub,ispec)
+        if(lines_species_fullmolec(ispec)) then
+           iup    = lines_levelup(iline,ispec)
+           idown  = lines_leveldown(iline,ispec)
+           nup    = lines_ray_levpop(iup,ispec,1)
+           ndown  = lines_ray_levpop(idown,ispec,1)
+           gratio = lines_level_gdeg(iup,ispec) / lines_level_gdeg(idown,ispec)
+        else
+           call lines_linelist_compute_ltepop(ispec,iline,         &
+                lines_ray_nrdens(ispec,1),temp_loc,                &
+                psum_local(ispec),ndown,nup)
+           gratio = lines_linelist_gup(iline,ispec) / lines_linelist_gdown(iline,ispec)
+        endif
+        if((nup.eq.0.d0).and.(ndown.eq.0.d0)) cycle
+        nu0        = lines_nu0(iline,ispec)
+        nu0_shift  = nu0 + doppler_loc * nu0
+        aud        = lines_aud(iline,ispec)
+        bud        = aud * const2 / (nu0 * nu0 * nu0)
+        bdu        = bud * gratio
+        alpha      = cc / (a * nu0)
+        phi_prefac = alpha / sqrtpi
+        j_base     = const1 * nu0 * aud * nup * phi_prefac
+        alp_raw    = const1 * nu0 * (bdu * ndown - bud * nup)
+        if(lines_profile.eq.0) then
+           if(alp_raw.ge.0.d0) then
+              alp_base = alp_raw * phi_prefac
+              do inu=inu0,inu1
+                 x  = (freq(inu) - nu0_shift) * alpha
+                 x2 = x * x
+                 if(x2.lt.100.d0) then
+                    ex       = exp(-x2)
+                    src(inu) = src(inu) + j_base * ex
+                    alp(inu) = alp(inu) + alp_base * ex
+                 endif
+              enddo
+           else
+              do inu=inu0,inu1
+                 x  = (freq(inu) - nu0_shift) * alpha
+                 x2 = x * x
+                 if(x2.lt.700.d0) then
+                    ex       = exp(-x2)
+                    src(inu) = src(inu) + j_base * ex
+                    if(alp_raw*phi_prefac*ex.lt.0.d0) then
+                       alp(inu) = alp(inu) + 1d-60
+                       lines_maser_warning = .true.
+                    endif
+                 endif
+              enddo
+           endif
+        elseif(lines_profile.eq.1) then
+           y = alpha * lorentz_loc
+           if(alp_raw.ge.0.d0) then
+              alp_base = alp_raw * phi_prefac
+              do inu=inu0,inu1
+                 x        = (freq(inu) - nu0_shift) * alpha
+                 ex       = voigt_humlicek(x,y)
+                 src(inu) = src(inu) + j_base * ex
+                 alp(inu) = alp(inu) + alp_base * ex
+              enddo
+           else
+              do inu=inu0,inu1
+                 x        = (freq(inu) - nu0_shift) * alpha
+                 ex       = voigt_humlicek(x,y)
+                 src(inu) = src(inu) + j_base * ex
+                 dum      = alp_raw * phi_prefac * ex
+                 if(dum.lt.0.d0) then
+                    dum = 1d-60
+                    lines_maser_warning = .true.
+                 endif
+                 alp(inu) = alp(inu) + dum
+              enddo
+           endif
+        endif
+     enddo
+  enddo
+  !
+  ! Check that the opacity is non-negative. We do not allow masers!
   !
   do inu=inu0,inu1
-     !
-     ! Loop over actively contributing lines
-     !
-     do ispec=1,lines_nr_species
-        !
-        ! Compute Gaussian line width
-        !
-        a = sqrt(lines_ray_turb(1)**2 + 2*kk*lines_ray_temp(1)/lines_umass(ispec))
-        !
-        ! Loop over all active lines
-        !
-        do ilinesub=1,active_nrlines(ispec)
-           !
-           ! Get line index
-           !
-           iline = active_lines(ilinesub,ispec)
-           !
-           ! To get the populations and statistical weights, we must 
-           ! distinguish between molecules that have level data and
-           ! those that have linelists.
-           !
-           if(lines_species_fullmolec(ispec)) then
-              !
-              ! Level data available, and populations have been computed.
-              !
-              ! Find the upper and lower level population
-              !
-              nup   = lines_ray_levpop(lines_levelup(iline,ispec),ispec,1)
-              ndown = lines_ray_levpop(lines_leveldown(iline,ispec),ispec,1)
-              !
-              ! Ratio of degenerations
-              !
-              gratio = lines_level_gdeg(lines_levelup(iline,ispec),ispec) /   &
-                       lines_level_gdeg(lines_leveldown(iline,ispec),ispec)
-           else
-              !
-              ! Line list molecule. We must compute the levels on-the-fly
-              !
-              call lines_linelist_compute_ltepop(ispec,iline,         &
-                   lines_ray_nrdens(ispec,1),lines_ray_temp(1),       &
-                   lines_psum_local(ispec),ndown,nup)
-              !
-              ! The ratio of statistical weights:
-              !
-              gratio = lines_linelist_gup(iline,ispec) /              &
-                       lines_linelist_gdown(iline,ispec)
-              !
-           endif
-           !
-           ! Compute distance from line center
-           !
-           ! Note: doppler positive means moving toward observer, hence
-           !       the minus sign
-           !
-           dnu   = freq(inu) - lines_nu0(iline,ispec) - &
-                   lines_ray_doppler(1)*lines_nu0(iline,ispec)
-           !
-           ! Now we have to choose the line profile
-           !
-           select case(lines_profile)
-           case(0)
-              !
-              ! Gaussian profile
-              !
-              phi   = exp(-(cc*dnu/(lines_nu0(iline,ispec)*a))**2) * &
-                            cc / (a*lines_nu0(iline,ispec)*sqrtpi)
-           case(1)
-              !
-              ! Voigt profile
-              ! Note: the lines_ray_lorentz_delta must be set.
-              ! (Added by Thomas Peters 2011)
-              !
-              alpha = cc / a / lines_nu0(iline,ispec)
-              x     = alpha * dnu
-              y     = alpha * lines_ray_lorentz_delta(1)
-              phi   = ( alpha / sqrtpi ) * voigt_humlicek(x,y)
-           end select
-           !
-           ! The j_nu is now:
-           !
-           !                 h nu_0
-           !          j_nu = ------ n_up A_ud phi(nu)
-           !                  4 pi
-           !
-           src(inu) = src(inu) +                                   &
-                const1 * lines_nu0(iline,ispec) * phi *            &
-                lines_aud(iline,ispec) * nup 
-           !
-           ! Compute the Bud and Bdu
-           !
-           bud = lines_aud(iline,ispec) * const2 / lines_nu0(iline,ispec)**3
-           bdu = bud * gratio
-           !
-           ! The alpha_nu is now:
-           !
-           !                 h nu_0
-           !      alpha_nu = ------ ( n_down B_du - n_up B_ud ) phi(nu)
-           !                  4 pi
-           !
-           dum      = const1 * lines_nu0(iline,ispec) * phi *      &
-                      ( bdu * ndown - bud * nup )
-           !
-           ! As of version 0.36 we prevent masering here.
-           !
-           if(dum.lt.0.d0) then
-              dum = 1d-60
-              lines_maser_warning = .true.
-           endif
-           !
-           ! Add to alp
-           !
-           alp(inu) = alp(inu) + dum
-           !
-        enddo
-     enddo
-     !
-     ! Check that the opacity is non-negative. We do not allow masers!
-     !
      if(alp(inu).lt.0.d0) then
         write(stdo,*) 'PROBLEM: Encountered negative opacity in lines!'
         write(stdo,*) '         Aborting...'
@@ -6536,6 +6543,7 @@ subroutine lines_get_active_nup_ndown(nlines,nup,ndown)
    implicit none
    integer :: iline,ilinesub,ispec,nlines,icnt,itemp
    doubleprecision :: nup(1:nlines),ndown(1:nlines)
+   doubleprecision :: psum_local(max(1,lines_nr_species))
    doubleprecision :: nu,nd
    doubleprecision :: gratio,eps
    !
@@ -6561,6 +6569,7 @@ subroutine lines_get_active_nup_ndown(nlines,nup,ndown)
             !
             ! Find the location of the current temperature in the partition function table
             !
+            itemp = 0
             call hunt(lines_partition_temperature(:,ispec),               &
                       lines_partition_ntemp(ispec),lines_ray_temp(1),itemp)
             if(itemp.ge.lines_partition_ntemp(ispec)) then
@@ -6585,7 +6594,7 @@ subroutine lines_get_active_nup_ndown(nlines,nup,ndown)
             !
             ! Construct the partition function by linear interpolation in the table
             !
-            lines_psum_local(ispec) =                              &
+            psum_local(ispec) =                                    &
                  (1-eps)*lines_partition_function(itemp,ispec) +   &
                      eps*lines_partition_function(itemp+1,ispec)
          endif
@@ -6628,7 +6637,7 @@ subroutine lines_get_active_nup_ndown(nlines,nup,ndown)
             !
             call lines_linelist_compute_ltepop(ispec,iline,         &
                  lines_ray_nrdens(ispec,1),lines_ray_temp(1),       &
-                 lines_psum_local(ispec),nd,nu)
+                 psum_local(ispec),nd,nu)
             ndown(icnt) = nd
             nup(icnt)   = nu
          endif
@@ -6652,141 +6661,129 @@ subroutine lines_get_active_nup_ndown(nlines,nup,ndown)
 ! terms for all these sub-elements, starting from the nup and ndown
 ! for each of the lines that may contribute.
 ! ----------------------------------------------------------------------------
+!----------------------------------------------------------------------------
+!        PRECOMPUTE PER-CHANNEL ACTIVE-LINE CONSTANTS FOR DOPPLER CATCHING
+!----------------------------------------------------------------------------
+subroutine lines_prepare_doppcatch_cache(nlines)
+  implicit none
+  integer, intent(in) :: nlines
+  integer :: ispec,ilinesub,iline,icnt
+  double precision :: nu0,aud,gratio,bud,bdu
+  double precision, parameter :: const1=hh/(4*pi)
+  double precision, parameter :: const2=cc*cc/(2*hh)
+  !
+  if(allocated(lines_dc_2k_umass)) then
+     if(size(lines_dc_2k_umass).ne.lines_nr_species) then
+        deallocate(lines_dc_2k_umass,lines_dc_sqrt_2k_umass_c,lines_dc_spec_start,lines_dc_spec_end)
+     endif
+  endif
+  if(.not.allocated(lines_dc_2k_umass)) then
+     allocate(lines_dc_2k_umass(1:lines_nr_species))
+     allocate(lines_dc_sqrt_2k_umass_c(1:lines_nr_species))
+     allocate(lines_dc_spec_start(1:lines_nr_species))
+     allocate(lines_dc_spec_end(1:lines_nr_species))
+  endif
+  if(allocated(lines_dc_nu0)) then
+     if(size(lines_dc_nu0).ne.nlines) then
+        deallocate(lines_dc_nu0,lines_dc_cc_inv_nu0,lines_dc_phi_pref)
+        deallocate(lines_dc_jpref,lines_dc_bdu_pref,lines_dc_bud_pref)
+     endif
+  endif
+  if(.not.allocated(lines_dc_nu0)) then
+     allocate(lines_dc_nu0(1:nlines))
+     allocate(lines_dc_cc_inv_nu0(1:nlines))
+     allocate(lines_dc_phi_pref(1:nlines))
+     allocate(lines_dc_jpref(1:nlines))
+     allocate(lines_dc_bdu_pref(1:nlines))
+     allocate(lines_dc_bud_pref(1:nlines))
+  endif
+  !
+  icnt = 0
+  do ispec=1,lines_nr_species
+     lines_dc_2k_umass(ispec)        = 2.d0 * kk / lines_umass(ispec)
+     lines_dc_sqrt_2k_umass_c(ispec) = sqrt(lines_dc_2k_umass(ispec)) / cc
+     lines_dc_spec_start(ispec)      = icnt + 1
+     do ilinesub=1,active_nrlines(ispec)
+        icnt  = icnt + 1
+        iline = active_lines(ilinesub,ispec)
+        nu0   = lines_nu0(iline,ispec)
+        aud   = lines_aud(iline,ispec)
+        if(lines_species_fullmolec(ispec)) then
+           gratio = lines_level_gdeg(lines_levelup(iline,ispec),ispec) /   &
+                    lines_level_gdeg(lines_leveldown(iline,ispec),ispec)
+        else
+           gratio = lines_linelist_gup(iline,ispec) /              &
+                    lines_linelist_gdown(iline,ispec)
+        endif
+        bud = aud * const2 / (nu0 * nu0 * nu0)
+        bdu = bud * gratio
+        lines_dc_nu0(icnt)        = nu0
+        lines_dc_cc_inv_nu0(icnt) = cc / nu0
+        lines_dc_phi_pref(icnt)   = cc / (sqrtpi * nu0)
+        lines_dc_jpref(icnt)      = const1 * nu0 * aud
+        lines_dc_bdu_pref(icnt)   = const1 * nu0 * bdu
+        lines_dc_bud_pref(icnt)   = const1 * nu0 * bud
+     enddo
+     lines_dc_spec_end(ispec) = icnt
+  enddo
+end subroutine lines_prepare_doppcatch_cache
+
+
 subroutine lines_jnu_anu_from_nup_ndown(nlines,nup,ndown,doppler,&
                                   turb,temp,nu,anu,jnu)
   implicit none
-  integer :: icnt,nlines,iline,ispec,ilinesub
+  integer :: icnt,nlines,ispec,i0,i1
   doubleprecision :: nup(1:nlines),ndown(1:nlines)
-  double precision :: nu,anu,jnu,doppler,turb,temp,dnu,phi,a,alpha,x,y
-  double precision :: gratio,jbase,alpbase,bdu,bud
-  doubleprecision :: const1,const2
-  parameter(const1=hh/(4*pi))
-  parameter(const2=cc*cc/(2*hh))
-  icnt = 0
+  double precision :: nu,anu,jnu,doppler,turb,temp,dnu,phi,a2,inv_a,alpha,x,x2,y,nu0
+  double precision :: jbase,alpbase
   anu  = 0.d0
   jnu  = 0.d0
+  if(nlines.le.0) return
   do ispec=1,lines_nr_species
-     !
-     ! Compute the line width from (unresolved=subgrid) turbulence and 
-     ! the gas temperature, assuming that these are the only intrinsic 
-     ! broadning processes
-     !
-     a     = sqrt(turb**2 + 2*kk*temp/lines_umass(ispec))
-     !
-     ! Only include this molecule if a.gt.0. A zero a means that the molecule
-     ! is not included here.
-     !
-     if(a.gt.0.d0) then
-        !
-        ! Now for each line of this molecule
-        !
-        do ilinesub=1,active_nrlines(ispec)
-           !
-           ! Increase counter
-           !
-           icnt  = icnt + 1
-           if(icnt.gt.nlines) then
-              write(stdo,*) 'INTERNAL ERROR: In preparing doppler catch: Nr of lines inconsistent. Warn author.'
-              stop
-           endif
-           !
-           ! Get line index
-           !
-           iline = active_lines(ilinesub,ispec)
-           !
-           ! Compute distance from line center
-           !
-           ! Note: doppler positive means moving toward observer, hence
-           !       the minus sign
-           !
-           dnu   = nu - lines_nu0(iline,ispec) - &
-                        doppler*lines_nu0(iline,ispec)
-           !
-           ! Now we have to choose the line profile
-           !
-           select case(lines_profile)
-           case(0)
-              !
-              ! Gaussian profile
-              !
-              phi   = exp(-(cc*dnu/(lines_nu0(iline,ispec)*a))**2) * &
-                            cc / (a*lines_nu0(iline,ispec)*sqrtpi)
-           case(1)
-              !
-              ! Voigt profile
-              ! Note: the lines_ray_lorentz_delta must be set.
-              ! (Added by Thomas Peters 2011)
-              !
-              alpha = cc / a / lines_nu0(iline,ispec)
-              x     = alpha * dnu
-              y     = alpha * lines_ray_lorentz_delta(1)
-              phi   = ( alpha / sqrtpi ) * voigt_humlicek(x,y)
-           end select
-           !
-           ! The ratio of statistical weights:
-           !
-           if(lines_species_fullmolec(ispec)) then
-              !
-              ! Full molecule
-              !
-              gratio = lines_level_gdeg(lines_levelup(iline,ispec),ispec) /   &
-                       lines_level_gdeg(lines_leveldown(iline,ispec),ispec)
-           else
-              !
-              ! Line list molecule
-              !
-              gratio = lines_linelist_gup(iline,ispec) /              &
-                       lines_linelist_gdown(iline,ispec)
-              !
-           endif
-           !
-           ! Compute the Bud and Bdu
-           !
-           bud = lines_aud(iline,ispec) * const2 / lines_nu0(iline,ispec)**3
-           bdu = bud * gratio
-           !
-           ! The j_base is now 
-           !
-           !               h nu_0
-           !      j_base = ------ n_up A_ud
-           !                4 pi
-           !
-           jbase = const1 * lines_nu0(iline,ispec) * lines_aud(iline,ispec) * nup(icnt)
-           !
-           ! The alpha_base is now:
-           !
-           !                   h nu_0
-           !      alpha_base = ------ ( n_down B_du - n_up B_ud ) 
-           !                    4 pi
-           !
-           alpbase = const1 * lines_nu0(iline,ispec) * ( bdu * ndown(icnt) - bud * nup(icnt) )
-           !
-           ! As of version 0.36 we prevent masering here
-           !
+     i0 = lines_dc_spec_start(ispec)
+     i1 = lines_dc_spec_end(ispec)
+     if(i1.lt.i0) cycle
+     a2 = turb*turb + lines_dc_2k_umass(ispec)*temp
+     if(a2.le.0.d0) cycle
+     inv_a = 1.d0 / sqrt(a2)
+     if(lines_profile.eq.0) then
+        do icnt=i0,i1
+           if((nup(icnt).eq.0.d0).and.(ndown(icnt).eq.0.d0)) cycle
+           nu0 = lines_dc_nu0(icnt)
+           dnu = nu - nu0 - doppler*nu0
+           x   = (lines_dc_cc_inv_nu0(icnt) * inv_a) * dnu
+           x2  = x * x
+           if(x2.ge.100.d0) cycle
+           phi     = exp(-x2) * (lines_dc_phi_pref(icnt) * inv_a)
+           jbase   = lines_dc_jpref(icnt) * nup(icnt)
+           alpbase = lines_dc_bdu_pref(icnt) * ndown(icnt) - lines_dc_bud_pref(icnt) * nup(icnt)
            if(alpbase.lt.0.d0) then
               alpbase = 1d-60
               lines_maser_warning = .true.
            endif
-           !
-           ! Add all line contributions to the anu and jnu
-           !
-           anu  = anu + alpbase * phi
-           jnu  = jnu + jbase * phi
-           !
+           anu = anu + alpbase * phi
+           jnu = jnu + jbase * phi
         enddo
      else
-        icnt = icnt + active_nrlines(ispec)
+        do icnt=i0,i1
+           if((nup(icnt).eq.0.d0).and.(ndown(icnt).eq.0.d0)) cycle
+           nu0   = lines_dc_nu0(icnt)
+           dnu   = nu - nu0 - doppler*nu0
+           alpha = lines_dc_cc_inv_nu0(icnt) * inv_a
+           x     = alpha * dnu
+           y     = alpha * lines_ray_lorentz_delta(1)
+           phi   = (lines_dc_phi_pref(icnt) * inv_a) * voigt_humlicek(x,y)
+           jbase   = lines_dc_jpref(icnt) * nup(icnt)
+           alpbase = lines_dc_bdu_pref(icnt) * ndown(icnt) - lines_dc_bud_pref(icnt) * nup(icnt)
+           if(alpbase.lt.0.d0) then
+              alpbase = 1d-60
+              lines_maser_warning = .true.
+           endif
+           anu = anu + alpbase * phi
+           jnu = jnu + jbase * phi
+        enddo
      endif
   enddo
-  !
-  ! Do a stupidity check
-  !
-  if(icnt.ne.nlines) then
-     write(stdo,*) 'INTERNAL ERROR while computing a_nu and j_nu for lines nup, ndown:'
-     write(stdo,*) '      nr of active lines mismatch. Warn author.'
-     write(stdo,*) '      icnt = ',icnt,' nlines = ',nlines
-     stop
-  endif
 end subroutine lines_jnu_anu_from_nup_ndown
 
 
